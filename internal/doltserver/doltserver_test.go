@@ -2331,6 +2331,31 @@ func TestInitRigSeedsIssuePrefixEmbedded(t *testing.T) {
 	if !strings.Contains(string(out), "tr") {
 		t.Fatalf("issue_prefix query missing tr:\n%s", out)
 	}
+
+	// A fresh rig must finish on the current split dependency schema. Beads
+	// migration 0043 removes the generated depends_on_id column, so any view
+	// left behind by an earlier migration that still references it makes the
+	// database unusable immediately after initialization.
+	cmd = exec.Command("dolt", "sql", "-q", "SHOW COLUMNS FROM dependencies")
+	cmd.Dir = RigDatabaseDir(townRoot, "testrig")
+	out, err = cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("inspect dependency schema: %v\n%s", err, out)
+	}
+	if strings.Contains(string(out), "depends_on_id") {
+		t.Fatalf("fresh dependency schema retained legacy depends_on_id:\n%s", out)
+	}
+	for _, column := range []string{"depends_on_issue_id", "depends_on_wisp_id", "depends_on_external"} {
+		if !strings.Contains(string(out), column) {
+			t.Fatalf("fresh dependency schema missing %s:\n%s", column, out)
+		}
+	}
+
+	cmd = exec.Command("dolt", "sql", "-q", "SELECT COUNT(*) FROM ready_issues")
+	cmd.Dir = RigDatabaseDir(townRoot, "testrig")
+	if out, err = cmd.CombinedOutput(); err != nil {
+		t.Fatalf("query ready_issues after rig initialization: %v\n%s", err, out)
+	}
 }
 
 // =============================================================================
