@@ -57,7 +57,7 @@ func TestPrepareWitnessDirCreatesMissingAddedRigWitnessDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read witness redirect: %v", err)
 	}
-	if got, want := string(redirectData), "../mayor/rig/.beads\n"; got != want {
+	if got, want := string(redirectData), "../../.beads\n"; got != want {
 		t.Fatalf("redirect = %q, want %q", got, want)
 	}
 }

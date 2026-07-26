@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os/exec"
 	"strings"
 
 	"github.com/steveyegge/gastown/internal/beads"
@@ -203,50 +202,34 @@ func autoSpawnPatrol(cfg PatrolConfig) (string, error) {
 	// instead of HQ) regardless of inherited BEADS_DIR. See gt-ctir.
 	resolvedBeadsDir := beads.ResolveBeadsDir(cfg.BeadsDir)
 
+	// Validate and render the formula in-process before mutating patrol state.
+	// Root-only patrols do not materialize formula steps in Beads, so invoking
+	// `bd mol wisp create` only adds a second formula-resolution path. In a
+	// routed town that path can interpret formula/variable identifiers as
+	// database prefixes (for example "gt" and "mo"), causing retries against
+	// nonexistent Dolt databases and tripping the shared client circuit.
+	desc, err := renderPatrolWispDescription(cfg)
+	if err != nil {
+		return "", fmt.Errorf("could not render patrol formula %s: %w", cfg.PatrolMolName, err)
+	}
+
 	// Burn any existing patrol wisps for this role before creating a new one.
 	// Without this, each patrol cycle leaks a root wisp into the DB, producing
 	// ~500-700 orphans/day across all patrol formulas (gt-92jh).
 	burnPreviousPatrolWisps(cfg)
 
-	// Find the proto ID for the patrol molecule
-	cmdCatalog := exec.Command("gt", "formula", "list")
-	cmdCatalog.Dir = cfg.BeadsDir
-	var stdoutCatalog, stderrCatalog bytes.Buffer
-	cmdCatalog.Stdout = &stdoutCatalog
-	cmdCatalog.Stderr = &stderrCatalog
-
-	if err := cmdCatalog.Run(); err != nil {
-		errMsg := strings.TrimSpace(stderrCatalog.String())
-		if errMsg != "" {
-			return "", fmt.Errorf("failed to list formulas: %s", errMsg)
-		}
-		return "", fmt.Errorf("failed to list formulas: %w", err)
-	}
-
-	// Find patrol molecule in formula list
-	// Format: "formula-name         description"
-	var protoID string
-	catalogLines := strings.Split(stdoutCatalog.String(), "\n")
-	for _, line := range catalogLines {
-		if strings.Contains(line, cfg.PatrolMolName) {
-			parts := strings.Fields(line)
-			if len(parts) > 0 {
-				protoID = parts[0]
-				break
-			}
-		}
-	}
-
-	if protoID == "" {
-		return "", fmt.Errorf("proto %s not found in catalog", cfg.PatrolMolName)
-	}
-
-	// Create the patrol wisp (root only — steps are read inline at prime time,
-	// not tracked as individual DB rows). Child wisps are reserved for pour=true
-	// formulas like releases where checkpoint recovery matters.
-	spawnArgs := []string{"mol", "wisp", "create", protoID, "--root-only", "--actor", cfg.RoleName}
-	for _, v := range cfg.ExtraVars {
-		spawnArgs = append(spawnArgs, "--var", v)
+	// Create the root directly in the explicitly pinned canonical database.
+	// Formula steps remain inline in the rendered description; child wisps are
+	// reserved for pour=true formulas where checkpoint recovery matters.
+	spawnArgs := []string{
+		"create",
+		"--ephemeral",
+		"--type=molecule",
+		"--wisp-type=patrol",
+		"--title=" + cfg.PatrolMolName,
+		"--priority=2",
+		"--actor=" + cfg.RoleName,
+		"--silent",
 	}
 	cmdSpawn := BdCmd(spawnArgs...).
 		WithAutoCommit().
@@ -261,32 +244,8 @@ func autoSpawnPatrol(cfg PatrolConfig) (string, error) {
 		return "", fmt.Errorf("failed to create patrol wisp: %s", stderrSpawn.String())
 	}
 
-	// Parse the created molecule ID from output
-	// Format: "Root issue: <rig>-wisp-<hash>" where rig prefix varies
-	var patrolID string
-	spawnOutput := stdoutSpawn.String()
-	for _, line := range strings.Split(spawnOutput, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "Root issue:") {
-			patrolID = strings.TrimSpace(strings.TrimPrefix(line, "Root issue:"))
-			break
-		}
-	}
-	// Fallback: look for any token containing "-wisp-"
-	if patrolID == "" {
-		for _, line := range strings.Split(spawnOutput, "\n") {
-			for _, p := range strings.Fields(line) {
-				if strings.Contains(p, "-wisp-") {
-					patrolID = p
-					break
-				}
-			}
-			if patrolID != "" {
-				break
-			}
-		}
-	}
-
+	// --silent emits only the created issue ID.
+	patrolID := strings.TrimSpace(stdoutSpawn.String())
 	if patrolID == "" {
 		return "", fmt.Errorf("created wisp but could not parse ID from output")
 	}
@@ -300,10 +259,7 @@ func autoSpawnPatrol(cfg PatrolConfig) (string, error) {
 		return patrolID, fmt.Errorf("created wisp %s but failed to hook", patrolID)
 	}
 
-	desc, err := renderPatrolWispDescription(cfg)
-	if err != nil {
-		style.PrintWarning("could not render patrol description for %s: %v", patrolID, err)
-	} else if err := updatePatrolWispDescription(cfg, resolvedBeadsDir, patrolID, desc); err != nil {
+	if err := updatePatrolWispDescription(cfg, resolvedBeadsDir, patrolID, desc); err != nil {
 		style.PrintWarning("could not write patrol description for %s: %v", patrolID, err)
 	}
 

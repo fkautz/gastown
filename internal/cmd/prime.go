@@ -855,20 +855,19 @@ func findAgentWorkOnce(ctx RoleContext, agentID string) (*beads.Issue, error) {
 	}
 
 	// Fallback: query by assignee.
-	hookedBeads, err := listAssignedActiveWork(b, agentID)
-	if err != nil {
-		return nil, fmt.Errorf("querying active work: %w", err)
-	}
-
 	// Town-level fallback: rig-level agents (polecats, crew) may have hooked
 	// HQ beads (hq-* prefix) stored in townRoot/.beads, not the rig's database.
 	// Matches the fallback in molecule_status.go and unsling.go. (gt-dtq7)
-	if len(hookedBeads) == 0 && !isTownLevelRole(agentID) && ctx.TownRoot != "" {
+	var hookedBeads []*beads.Issue
+	var err error
+	if !isTownLevelRole(agentID) && ctx.TownRoot != "" {
 		townB := beads.New(filepath.Join(ctx.TownRoot, ".beads"))
-		if townWork, err := listAssignedActiveWork(townB, agentID); err == nil && len(townWork) > 0 {
-			hookedBeads = townWork
-		}
-		// Town-level fallback errors are non-fatal — rig-level query succeeded
+		hookedBeads, err = listAssignedActiveWorkWithFallback(b, townB, agentID)
+	} else {
+		hookedBeads, err = listAssignedActiveWork(b, agentID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("querying active work: %w", err)
 	}
 
 	if len(hookedBeads) == 0 {
@@ -1296,7 +1295,13 @@ func ensureBeadsRedirect(ctx RoleContext) {
 	}
 
 	redirectPath := filepath.Join(ctx.WorkDir, ".beads", "redirect")
-	expected, err := beads.ComputeRedirectTarget(ctx.TownRoot, ctx.WorkDir)
+	var expected string
+	var err error
+	if ctx.Role == RoleWitness {
+		expected, err = beads.ComputeTownRedirectTarget(ctx.TownRoot, ctx.WorkDir)
+	} else {
+		expected, err = beads.ComputeRedirectTarget(ctx.TownRoot, ctx.WorkDir)
+	}
 	if err != nil {
 		// Preserve the old best-effort behavior: if target computation fails but
 		// a redirect exists, do not disturb the worktree during prime.
@@ -1308,7 +1313,11 @@ func ensureBeadsRedirect(ctx RoleContext) {
 	}
 
 	// Use shared helper - silently ignore errors during prime
-	_ = beads.SetupRedirect(ctx.TownRoot, ctx.WorkDir)
+	if ctx.Role == RoleWitness {
+		_ = beads.SetupTownRedirect(ctx.TownRoot, ctx.WorkDir)
+	} else {
+		_ = beads.SetupRedirect(ctx.TownRoot, ctx.WorkDir)
+	}
 }
 
 func worktreeBeadsNeedsCleanup(workDir string) bool {

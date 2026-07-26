@@ -101,7 +101,7 @@ func (m *Manager) prepareWitnessDir(townRoot string) (string, error) {
 	if err := os.MkdirAll(witnessDir, 0755); err != nil {
 		return "", fmt.Errorf("creating witness dir: %w", err)
 	}
-	if err := beads.SetupRedirect(townRoot, witnessDir); err != nil {
+	if err := beads.SetupTownRedirect(townRoot, witnessDir); err != nil {
 		return "", fmt.Errorf("ensuring witness beads redirect: %w", err)
 	}
 	return witnessDir, nil

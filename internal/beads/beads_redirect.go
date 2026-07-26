@@ -422,6 +422,35 @@ func SetupRedirect(townRoot, worktreePath string) error {
 		}
 	}
 
+	return setupRedirectFile(worktreePath, redirectPath)
+}
+
+// ComputeTownRedirectTarget returns a redirect from worktreePath directly to
+// the town-level .beads directory. Witness workspaces use this because their
+// patrols and HQ handoffs are town-owned, while rig inspection is explicitly
+// routed by Gas Town commands.
+func ComputeTownRedirectTarget(townRoot, worktreePath string) (string, error) {
+	if townRoot == "" || worktreePath == "" {
+		return "", fmt.Errorf("town root and worktree path are required")
+	}
+	target := filepath.Join(townRoot, ".beads")
+	redirectPath, err := filepath.Rel(worktreePath, target)
+	if err != nil {
+		return "", fmt.Errorf("computing town beads redirect: %w", err)
+	}
+	return filepath.ToSlash(redirectPath), nil
+}
+
+// SetupTownRedirect creates a direct redirect to townRoot/.beads.
+func SetupTownRedirect(townRoot, worktreePath string) error {
+	redirectPath, err := ComputeTownRedirectTarget(townRoot, worktreePath)
+	if err != nil {
+		return err
+	}
+	return setupRedirectFile(worktreePath, redirectPath)
+}
+
+func setupRedirectFile(worktreePath, redirectPath string) error {
 	// Clean up runtime/identity files in .beads/ but preserve tracked docs (formulas/, README.md, etc.)
 	worktreeBeadsDir := filepath.Join(worktreePath, ".beads")
 
