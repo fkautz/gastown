@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/steveyegge/gastown/internal/beads"
 )
@@ -583,6 +584,81 @@ func TestRunWeeklyRollupStopsBeforeMailWhenAuditCloseFails(t *testing.T) {
 		t.Fatalf("error = %v, want auto-close failure", err)
 	}
 	assertNoMailSent(t, mailLog)
+}
+
+func TestRunWeeklyRollupDoesNotDuplicateMailForClosedAuditBeyondDefaultLimit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script command stubs not supported on Windows")
+	}
+
+	now := time.Now().UTC()
+	weekEnd := now.Format("2006-01-02")
+	weekStart := now.AddDate(0, 0, -7).Format("2006-01-02")
+
+	binDir := t.TempDir()
+	argsLog := filepath.Join(t.TempDir(), "bd-args.log")
+	mailLog := filepath.Join(t.TempDir(), "mail.log")
+
+	// Only the all-status, unlimited query can see the already-closed audit
+	// event. This simulates the event being excluded both by the default open
+	// status and by the former 20-event cap.
+	bdScript := `#!/bin/sh
+case "$1" in
+  list)
+    printf '%s\n' "$*" >> "$BD_ARGS_LOG"
+    if [ "$*" = "list --type=event --status=all --json --limit=0" ]; then
+      printf '[{"id":"hq-weekly-closed","title":"%s","status":"closed"}]\n' "$EXPECTED_WEEKLY_TITLE"
+    else
+      printf '[]\n'
+    fi
+    ;;
+  create)
+    printf 'hq-new\n'
+    ;;
+  close)
+    exit 0
+    ;;
+  *)
+    echo "unexpected bd command: $*" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(bdScript), 0755); err != nil {
+		t.Fatalf("write fake bd: %v", err)
+	}
+
+	gtScript := `#!/bin/sh
+if [ "$1" = "mail" ]; then
+  echo "$*" >> "$MAIL_LOG"
+  exit 0
+fi
+echo "unexpected gt command: $*" >&2
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(binDir, "gt"), []byte(gtScript), 0755); err != nil {
+		t.Fatalf("write fake gt: %v", err)
+	}
+
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BD_ARGS_LOG", argsLog)
+	t.Setenv("MAIL_LOG", mailLog)
+	t.Setenv("EXPECTED_WEEKLY_TITLE", "Weekly Compaction Rollup "+weekStart+" to "+weekEnd)
+	resetCompactReportFlags(t)
+
+	if err := runWeeklyRollup(); err != nil {
+		t.Fatalf("runWeeklyRollup: %v", err)
+	}
+	assertNoMailSent(t, mailLog)
+
+	args, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read bd args: %v", err)
+	}
+	wantArgs := "list --type=event --status=all --json --limit=0\n"
+	if string(args) != wantArgs {
+		t.Fatalf("bd args = %q, want exactly %q", string(args), wantArgs)
+	}
 }
 
 func resetCompactReportFlags(t *testing.T) {
