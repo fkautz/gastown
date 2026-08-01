@@ -333,6 +333,87 @@ func TestApplyAgentFieldsToCapacitySnapshotSeparatesPendingMR(t *testing.T) {
 	}
 }
 
+func TestApplyRigCapacityEvidenceSeparatesMissingAgentFromDatabaseHealth(t *testing.T) {
+	snapshot := polecatCapacitySnapshot{}
+	applyRigCapacityEvidence(
+		&snapshot,
+		"casimir",
+		"ca",
+		[]string{"agate"},
+		map[string]*beads.Issue{},
+		nil,
+		map[string]*beads.Issue{},
+		nil,
+		nil,
+	)
+
+	if len(snapshot.RigHealth) != 1 {
+		t.Fatalf("rig health = %#v, want one entry", snapshot.RigHealth)
+	}
+	health := snapshot.RigHealth[0]
+	if health.Database != "healthy" {
+		t.Fatalf("database health = %q, want healthy", health.Database)
+	}
+	if health.AgentLookup != "degraded" {
+		t.Fatalf("agent lookup health = %q, want degraded", health.AgentLookup)
+	}
+	if len(health.Failures) != 1 || health.Failures[0].Code != "agent_record_missing" {
+		t.Fatalf("failures = %#v, want agent_record_missing", health.Failures)
+	}
+	if snapshot.ReusableIdle != 0 || snapshot.RecoveryBlocked != 1 {
+		t.Fatalf("capacity = %+v, missing record must not be reusable", snapshot)
+	}
+}
+
+func TestApplyRigCapacityEvidenceAgentListFailureDoesNotPoisonDatabaseHealth(t *testing.T) {
+	snapshot := polecatCapacitySnapshot{}
+	applyRigCapacityEvidence(
+		&snapshot,
+		"casimir",
+		"ca",
+		[]string{"agate"},
+		nil,
+		errors.New("agent list unavailable"),
+		map[string]*beads.Issue{},
+		nil,
+		nil,
+	)
+
+	health := snapshot.RigHealth[0]
+	if health.Database != "healthy" || health.AgentLookup != "degraded" {
+		t.Fatalf("health = %#v, want healthy database and degraded agent lookup", health)
+	}
+	if len(health.Failures) != 1 || health.Failures[0].Code != "agent_list_failed" {
+		t.Fatalf("failures = %#v, want typed agent_list_failed", health.Failures)
+	}
+}
+
+func TestApplyRigCapacityEvidenceDatabaseFailureFailsAdmissionClosed(t *testing.T) {
+	snapshot := polecatCapacitySnapshot{Max: 4}
+	applyRigCapacityEvidence(
+		&snapshot,
+		"casimir",
+		"ca",
+		[]string{"agate"},
+		map[string]*beads.Issue{},
+		nil,
+		nil,
+		errors.New("issues table unavailable"),
+		nil,
+	)
+
+	if !snapshot.hasDatabaseFailure() {
+		t.Fatalf("snapshot = %+v, want database failure", snapshot)
+	}
+	health := snapshot.RigHealth[0]
+	if health.Database != "degraded" || health.AgentLookup != "degraded" {
+		t.Fatalf("health = %#v, want independently degraded components", health)
+	}
+	if len(health.Failures) != 2 || health.Failures[0].Code != "active_work_lookup_failed" || health.Failures[1].Code != "agent_record_missing" {
+		t.Fatalf("failures = %#v, want typed database and missing-agent failures", health.Failures)
+	}
+}
+
 func TestCapacitySnapshotRecoveryBlockedDoesNotAlwaysConsumeFreeCapacity(t *testing.T) {
 	snapshot := polecatCapacitySnapshot{Max: 3}
 	applyWorkstateDispositionToCapacitySnapshot(&snapshot, polecat.StateIdle, polecat.WorkstateDisposition{

@@ -462,7 +462,23 @@ func TestShouldNotifyMayorSlotOpenRequiresSafeRecovery(t *testing.T) {
 		{
 			name:    "check failure suppresses",
 			err:     errors.New("boom"),
-			wantMsg: "check-recovery failed",
+			wantMsg: "empty_response",
+		},
+		{
+			name:    "blank successful response is typed failure",
+			output:  "   ",
+			wantMsg: "empty_response",
+		},
+		{
+			name:    "timeout is typed failure",
+			err:     errors.New("recovery_check_timeout: deadline exceeded"),
+			wantMsg: "recovery_check_timeout",
+		},
+		{
+			name:    "structured command failure preserves code",
+			output:  `{"verdict":"ERROR","error":{"code":"polecat_not_found","message":"missing"}}`,
+			err:     errors.New("exit status 1"),
+			wantMsg: "polecat_not_found",
 		},
 	}
 

@@ -22,15 +22,38 @@ const polecatAdmissionReservationTTL = 30 * time.Minute
 var acquirePolecatAdmissionFn = acquirePolecatAdmission
 
 type polecatCapacitySnapshot struct {
-	Max             int `json:"max"`
-	Working         int `json:"working"`
-	RecoveryBlocked int `json:"recovery_blocked"`
-	ReusableIdle    int `json:"reusable_idle"`
-	PendingMR       int `json:"pending_mr"`
-	Reservations    int `json:"reservations"`
-	Free            int `json:"free"`
-	ActiveSessions  int `json:"active_sessions"`
+	Max             int                 `json:"max"`
+	Working         int                 `json:"working"`
+	RecoveryBlocked int                 `json:"recovery_blocked"`
+	ReusableIdle    int                 `json:"reusable_idle"`
+	PendingMR       int                 `json:"pending_mr"`
+	Reservations    int                 `json:"reservations"`
+	Free            int                 `json:"free"`
+	ActiveSessions  int                 `json:"active_sessions"`
+	RigHealth       []rigCapacityHealth `json:"rig_health,omitempty"`
 	capacityUsed    int
+}
+
+type rigCapacityHealth struct {
+	Rig         string                  `json:"rig"`
+	Database    string                  `json:"database"`
+	AgentLookup string                  `json:"agent_lookup"`
+	Failures    []capacityLookupFailure `json:"failures,omitempty"`
+}
+
+type capacityLookupFailure struct {
+	Component string `json:"component"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+}
+
+func (s polecatCapacitySnapshot) hasDatabaseFailure() bool {
+	for _, health := range s.RigHealth {
+		if health.Database != "healthy" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s polecatCapacitySnapshot) occupied() int {
@@ -132,11 +155,15 @@ func acquirePolecatAdmission(townRoot, rigName, beadID, operation string) (*pole
 		return nil, polecatCapacitySnapshot{}, err
 	}
 	if snapshot.Free <= 0 {
+		reason := "configured scheduler.max_polecats capacity is full"
+		if snapshot.hasDatabaseFailure() {
+			reason = "rig database capacity evidence is degraded"
+		}
 		return nil, snapshot, &polecatCapacityAdmissionError{
 			Snapshot: snapshot,
 			Rig:      rigName,
 			Bead:     beadID,
-			Reason:   "configured scheduler.max_polecats capacity is full",
+			Reason:   reason,
 		}
 	}
 
@@ -213,22 +240,12 @@ func polecatCapacitySnapshotForTownNoCleanup(townRoot string) (polecatCapacitySn
 		}
 
 		rigBeads := beads.New(rigPath)
-		agents, err := rigBeads.ListAgentBeads()
-		if err != nil {
-			return snapshot, fmt.Errorf("listing agent beads for %s capacity: %w", rigName, err)
-		}
-		activeWork, err := listActivePolecatWorkByName(rigBeads, rigName)
-		if err != nil {
-			return snapshot, fmt.Errorf("listing active polecat work for %s capacity: %w", rigName, err)
-		}
+		agents, agentLookupErr := rigBeads.ListAgentBeads()
+		activeWork, activeWorkErr := listActivePolecatWorkByName(rigBeads, rigName)
 		prefix := beads.GetPrefixForRig(townRoot, rigName)
-		for _, name := range polecatNames {
-			agentID := beads.PolecatBeadIDWithPrefix(prefix, rigName, name)
-			issue := agents[agentID]
-			fields := parsePolecatAgentFields(issue)
-			applyAgentFieldsToCapacitySnapshot(&snapshot, rigName, name, fields, activeWork[name], sessions)
-		}
+		applyRigCapacityEvidence(&snapshot, rigName, prefix, polecatNames, agents, agentLookupErr, activeWork, activeWorkErr, sessions)
 	}
+	sort.Slice(snapshot.RigHealth, func(i, j int) bool { return snapshot.RigHealth[i].Rig < snapshot.RigHealth[j].Rig })
 
 	reservations, err := readPolecatAdmissionReservations(townRoot)
 	if err != nil {
@@ -240,8 +257,55 @@ func polecatCapacitySnapshotForTownNoCleanup(townRoot string) (polecatCapacitySn
 		if snapshot.Free < 0 {
 			snapshot.Free = 0
 		}
+		// Database evidence is authoritative for admission. An agent lookup may
+		// degrade independently (for example, a missing witness/polecat record),
+		// but an unreadable rig database must fail dispatch closed.
+		if snapshot.hasDatabaseFailure() {
+			snapshot.Free = 0
+		}
 	}
 	return snapshot, nil
+}
+
+func applyRigCapacityEvidence(snapshot *polecatCapacitySnapshot, rigName, prefix string, polecatNames []string, agents map[string]*beads.Issue, agentLookupErr error, activeWork map[string]*beads.Issue, activeWorkErr error, sessions polecatSessionSet) {
+	health := rigCapacityHealth{Rig: rigName, Database: "healthy", AgentLookup: "healthy"}
+	if activeWorkErr != nil {
+		health.Database = "degraded"
+		health.Failures = append(health.Failures, capacityLookupFailure{
+			Component: "database",
+			Code:      "active_work_lookup_failed",
+			Message:   activeWorkErr.Error(),
+		})
+	}
+	if agentLookupErr != nil {
+		health.AgentLookup = "degraded"
+		health.Failures = append(health.Failures, capacityLookupFailure{
+			Component: "agent_lookup",
+			Code:      "agent_list_failed",
+			Message:   agentLookupErr.Error(),
+		})
+	}
+
+	for _, name := range polecatNames {
+		agentID := beads.PolecatBeadIDWithPrefix(prefix, rigName, name)
+		issue := agents[agentID]
+		if issue == nil && agentLookupErr == nil {
+			health.AgentLookup = "degraded"
+			health.Failures = append(health.Failures, capacityLookupFailure{
+				Component: "agent_lookup",
+				Code:      "agent_record_missing",
+				Message:   agentID,
+			})
+		}
+		fields := parsePolecatAgentFields(issue)
+		if activeWorkErr != nil {
+			item := buildPolecatInventoryItemFromEvidence(rigName, name, fields, polecatActiveWorkLookupError(activeWorkErr), sessions)
+			applyWorkstateDispositionToCapacitySnapshot(snapshot, item.State, item.Disposition)
+			continue
+		}
+		applyAgentFieldsToCapacitySnapshot(snapshot, rigName, name, fields, activeWork[name], sessions)
+	}
+	snapshot.RigHealth = append(snapshot.RigHealth, health)
 }
 
 func listPolecatDirectoryNames(rigPath string) ([]string, error) {

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/polecat"
 )
@@ -102,6 +104,46 @@ func TestCheckNukeActiveMRSafety(t *testing.T) {
 	err = checkNukeActiveMRSafety(lookupErrorChecker, "toast", "gastown", false)
 	if err == nil || !strings.Contains(err.Error(), "agent_lookup_error") {
 		t.Fatalf("lookup-error check = %v, want fail-closed agent_lookup_error", err)
+	}
+}
+
+func TestCheckRecoveryJSONFailureIsStructuredAndNonzero(t *testing.T) {
+	previous := polecatCheckRecoveryJSON
+	t.Cleanup(func() { polecatCheckRecoveryJSON = previous })
+	polecatCheckRecoveryJSON = true
+
+	var output bytes.Buffer
+	command := &cobra.Command{}
+	command.SetOut(&output)
+	err := runPolecatCheckRecovery(command, []string{"invalid/"})
+	code, silent := IsSilentExit(err)
+	if !silent || code == 0 {
+		t.Fatalf("runPolecatCheckRecovery() error = %v, want nonzero silent exit", err)
+	}
+
+	var failure RecoveryCommandFailure
+	if jsonErr := json.Unmarshal(output.Bytes(), &failure); jsonErr != nil {
+		t.Fatalf("recovery failure output is not JSON: %v\n%s", jsonErr, output.String())
+	}
+	if failure.Verdict != "ERROR" || failure.Error.Code != "invalid_target" || failure.Error.Message == "" {
+		t.Fatalf("failure = %#v, want typed invalid_target error", failure)
+	}
+}
+
+func TestRecoveryAgentLookupStatusSeparatesMissingRecordFromLookupFailure(t *testing.T) {
+	missing := recoveryAgentLookupStatus("ca-casimir-polecat-agate", nil, nil)
+	if missing.Status != "degraded" || missing.Code != "agent_record_missing" {
+		t.Fatalf("missing lookup = %#v, want agent_record_missing", missing)
+	}
+
+	failed := recoveryAgentLookupStatus("ca-casimir-polecat-agate", nil, errors.New("query timeout"))
+	if failed.Status != "degraded" || failed.Code != "agent_lookup_failed" || !strings.Contains(failed.Message, "timeout") {
+		t.Fatalf("failed lookup = %#v, want typed agent_lookup_failed", failed)
+	}
+
+	healthy := recoveryAgentLookupStatus("ca-casimir-polecat-agate", &beads.AgentFields{}, nil)
+	if healthy.Status != "healthy" || healthy.Code != "" {
+		t.Fatalf("healthy lookup = %#v", healthy)
 	}
 }
 
