@@ -190,12 +190,9 @@ func isRoleCommand(cmd *cobra.Command) bool {
 }
 
 func isDoneCommand(cmd *cobra.Command) bool {
-	for c := cmd; c != nil; c = c.Parent() {
-		if c.Name() == "done" {
-			return true
-		}
-	}
-	return false
+	// Only the root-level `gt done` command performs polecat teardown. Nested
+	// commands such as `gt dog done` must not inherit its polecat-only guards.
+	return cmd != nil && cmd.Name() == "done" && cmd.Parent() != nil && cmd.Parent().Parent() == nil
 }
 
 // initCLITheme initializes the CLI color theme based on settings and environment.

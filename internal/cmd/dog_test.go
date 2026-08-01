@@ -273,6 +273,40 @@ func TestDogDone_WorkingToIdle(t *testing.T) {
 	}
 }
 
+func TestDogDone_OnlyClearsTargetDog(t *testing.T) {
+	m, tmpDir := testDogManager(t)
+	now := time.Now()
+
+	setupTestDog(t, m, tmpDir, "alpha", &dog.DogState{
+		Name: "alpha", State: dog.StateWorking, Work: "mol-dog-reaper",
+		LastActive: now, CreatedAt: now, UpdatedAt: now,
+	})
+	setupTestDog(t, m, tmpDir, "bravo", &dog.DogState{
+		Name: "bravo", State: dog.StateWorking, Work: "other-work",
+		LastActive: now, CreatedAt: now, UpdatedAt: now,
+	})
+
+	if err := m.ClearWork("alpha"); err != nil {
+		t.Fatalf("ClearWork(alpha) error = %v", err)
+	}
+
+	alpha, err := m.Get("alpha")
+	if err != nil {
+		t.Fatalf("Get(alpha) error = %v", err)
+	}
+	if alpha.State != dog.StateIdle || alpha.Work != "" {
+		t.Errorf("alpha after clear = state=%q work=%q, want idle with no work", alpha.State, alpha.Work)
+	}
+
+	bravo, err := m.Get("bravo")
+	if err != nil {
+		t.Fatalf("Get(bravo) error = %v", err)
+	}
+	if bravo.State != dog.StateWorking || bravo.Work != "other-work" {
+		t.Errorf("bravo after clearing alpha = state=%q work=%q, want working with original work", bravo.State, bravo.Work)
+	}
+}
+
 // TestDogDone_NotFound verifies error handling for non-existent dog.
 func TestDogDone_NotFound(t *testing.T) {
 	m, _ := testDogManager(t)
