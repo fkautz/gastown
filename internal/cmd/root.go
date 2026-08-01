@@ -190,12 +190,11 @@ func isRoleCommand(cmd *cobra.Command) bool {
 }
 
 func isDoneCommand(cmd *cobra.Command) bool {
-	for c := cmd; c != nil; c = c.Parent() {
-		if c.Name() == "done" {
-			return true
-		}
-	}
-	return false
+	// Only the root-level `gt done` needs the polecat worktree guard. Nested
+	// commands such as `gt dog done` have their own completion lifecycle and
+	// must not be classified as a polecat submission merely because they share
+	// the command name.
+	return cmd != nil && cmd.Name() == "done" && cmd.Parent() != nil && cmd.Parent().Parent() == nil
 }
 
 // initCLITheme initializes the CLI color theme based on settings and environment.

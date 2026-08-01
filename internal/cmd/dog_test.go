@@ -3,13 +3,16 @@ package cmd
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/dog"
+	"github.com/steveyegge/gastown/internal/testutil"
 )
 
 // =============================================================================
@@ -281,6 +284,138 @@ func TestDogDone_NotFound(t *testing.T) {
 	if err != dog.ErrDogNotFound {
 		t.Errorf("ClearWork() error = %v, want ErrDogNotFound", err)
 	}
+}
+
+// TestDogDoneCLIBypassesRootDoneGuard exercises the compiled CLI with a real
+// dog identity. It protects against classifying nested `gt dog done` as the
+// polecat-only root `gt done` command during PersistentPreRunE.
+func TestDogDoneCLIBypassesRootDoneGuard(t *testing.T) {
+	gtBinary := buildGT(t)
+
+	for _, tt := range []struct {
+		name string
+		args []string
+		dir  func(townRoot, dogWorktree string) string
+	}{
+		{
+			name: "explicit dog name",
+			args: []string{"dog", "done", "alpha"},
+			dir:  func(townRoot, _ string) string { return townRoot },
+		},
+		{
+			name: "auto-detected dog worktree",
+			args: []string{"dog", "done"},
+			dir:  func(_, dogWorktree string) string { return dogWorktree },
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			townRoot, mgr, dogWorktree := setupDogDoneCLITown(t)
+			cmd := exec.Command(gtBinary, tt.args...)
+			cmd.Dir = tt.dir(townRoot, dogWorktree)
+			cmd.Env = testutil.CleanGTEnv(
+				"GT_TOWN_ROOT="+townRoot,
+				"GT_ROOT="+townRoot,
+				"BD_ACTOR=dog",
+			)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("gt %s failed: %v\n%s", strings.Join(tt.args, " "), err, output)
+			}
+			if !strings.Contains(string(output), "Dog alpha returned to kennel (idle)") {
+				t.Fatalf("gt %s output = %q, want successful dog completion", strings.Join(tt.args, " "), output)
+			}
+
+			alpha, err := mgr.Get("alpha")
+			if err != nil {
+				t.Fatalf("get completed dog: %v", err)
+			}
+			if alpha.State != dog.StateIdle || alpha.Work != "" {
+				t.Fatalf("alpha after gt dog done = state %q, work %q; want idle with no work", alpha.State, alpha.Work)
+			}
+
+			bravo, err := mgr.Get("bravo")
+			if err != nil {
+				t.Fatalf("get unrelated dog: %v", err)
+			}
+			if bravo.State != dog.StateWorking || bravo.Work != "unrelated-work" {
+				t.Fatalf("gt dog done mutated unrelated dog: state %q, work %q", bravo.State, bravo.Work)
+			}
+		})
+	}
+}
+
+// TestRootDoneCLIStillRejectsBeforeRegistryFallback ensures the root command
+// remains protected even when the caller is a dog. In particular, the guard
+// must return before the registry fallback can create town-root rigs.json.
+func TestRootDoneCLIStillRejectsBeforeRegistryFallback(t *testing.T) {
+	townRoot, _, _ := setupDogDoneCLITown(t)
+	gtBinary := buildGT(t)
+	cmd := exec.Command(gtBinary, "done", "--status", ExitDeferred)
+	cmd.Dir = townRoot
+	cmd.Env = testutil.CleanGTEnv(
+		"GT_TOWN_ROOT="+townRoot,
+		"GT_ROOT="+townRoot,
+		"BD_ACTOR=dog",
+	)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("root gt done succeeded unexpectedly: %s", output)
+	}
+	if !strings.Contains(string(output), "gt done is for polecats only (BD_ACTOR=dog)") {
+		t.Fatalf("root gt done error = %q, want polecat worktree guard rejection", output)
+	}
+	if _, err := os.Stat(filepath.Join(townRoot, "rigs.json")); !os.IsNotExist(err) {
+		t.Fatalf("town root rigs.json exists after rejected root gt done; err=%v", err)
+	}
+}
+
+func setupDogDoneCLITown(t *testing.T) (string, *dog.Manager, string) {
+	t.Helper()
+	townRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(townRoot, "mayor"), 0755); err != nil {
+		t.Fatalf("create mayor directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(townRoot, "mayor", "town.json"), []byte(`{"name":"test-town"}`), 0644); err != nil {
+		t.Fatalf("write town config: %v", err)
+	}
+	rigsConfig := &config.RigsConfig{
+		Version: 1,
+		Rigs: map[string]config.RigEntry{
+			"gastown": {GitURL: "git@github.com:test/gastown.git"},
+		},
+	}
+	rigsData, err := json.Marshal(rigsConfig)
+	if err != nil {
+		t.Fatalf("marshal rigs config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(townRoot, "mayor", "rigs.json"), rigsData, 0644); err != nil {
+		t.Fatalf("write rigs config: %v", err)
+	}
+
+	mgr := dog.NewManager(townRoot, rigsConfig)
+	now := time.Now()
+	setupTestDog(t, mgr, townRoot, "alpha", &dog.DogState{
+		Name:       "alpha",
+		State:      dog.StateWorking,
+		Work:       "target-work",
+		LastActive: now,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	})
+	setupTestDog(t, mgr, townRoot, "bravo", &dog.DogState{
+		Name:       "bravo",
+		State:      dog.StateWorking,
+		Work:       "unrelated-work",
+		LastActive: now,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	})
+
+	dogWorktree := filepath.Join(townRoot, "deacon", "dogs", "alpha", "gastown")
+	if err := os.MkdirAll(dogWorktree, 0755); err != nil {
+		t.Fatalf("create dog worktree: %v", err)
+	}
+	return townRoot, mgr, dogWorktree
 }
 
 // =============================================================================
