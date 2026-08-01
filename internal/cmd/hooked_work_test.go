@@ -3,6 +3,8 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/steveyegge/gastown/internal/beads"
@@ -121,5 +123,74 @@ func TestActiveWorkMergeBeadListsDedupeAndSort(t *testing.T) {
 	}
 	if got[2].Title != "durable" {
 		t.Fatalf("duplicate should keep primary issue, got title %q", got[2].Title)
+	}
+}
+
+func TestListAssignedActiveWorkWithFallbackReturnsHQWorkDuringPrimaryCircuitError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mock bd script uses POSIX shell")
+	}
+
+	root := t.TempDir()
+	primaryDir := filepath.Join(root, "rig", ".beads")
+	fallbackDir := filepath.Join(root, "town", ".beads")
+	for dir, database := range map[string]string{
+		primaryDir:  "gastown",
+		fallbackDir: "hq",
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		metadata := []byte(`{"dolt_database":"` + database + `"}`)
+		if err := os.WriteFile(filepath.Join(dir, "metadata.json"), metadata, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	binDir := t.TempDir()
+	logPath := filepath.Join(binDir, "bd.log")
+	script := `#!/bin/sh
+printf '%s|%s\n' "$BEADS_DOLT_SERVER_DATABASE" "$*" >> "` + logPath + `"
+case "$BEADS_DOLT_SERVER_DATABASE" in
+  gastown)
+    echo "circuit breaker is open" >&2
+    exit 1
+    ;;
+  hq)
+    case " $* " in
+      *" --ephemeral "*) printf '%s\n' '[]' ;;
+      *) printf '%s\n' '[{"id":"hq-handoff1","title":"HQ handoff","status":"hooked","assignee":"gastown/polecats/ghoul"}]' ;;
+    esac
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BEADS_DOLT_SERVER_DATABASE", "stale")
+
+	work, err := listAssignedActiveWorkWithFallback(
+		beads.New(primaryDir),
+		beads.New(fallbackDir),
+		"gastown/polecats/ghoul",
+	)
+	if err != nil {
+		t.Fatalf("fallback lookup returned primary circuit error despite HQ work: %v", err)
+	}
+	if len(work) != 1 || work[0].ID != "hq-handoff1" {
+		t.Fatalf("fallback work = %#v, want hq-handoff1", work)
+	}
+
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(logData)
+	if !strings.Contains(log, "gastown|list ") || !strings.Contains(log, "hq|list ") {
+		t.Fatalf("lookup did not query both canonical databases:\n%s", log)
+	}
+	if strings.Contains(log, "gt|") || strings.Contains(log, "mo|") {
+		t.Fatalf("lookup attempted an invalid short database:\n%s", log)
 	}
 }

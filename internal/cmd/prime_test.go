@@ -1157,11 +1157,18 @@ func TestEnsureBeadsRedirect_WitnessCreatesRedirect(t *testing.T) {
 	rigRoot := filepath.Join(townRoot, "testrig")
 	witnessDir := filepath.Join(rigRoot, "witness")
 	mayorBeadsDir := filepath.Join(rigRoot, "mayor", "rig", ".beads")
+	townBeadsDir := filepath.Join(townRoot, ".beads")
 	if err := os.MkdirAll(witnessDir, 0755); err != nil {
 		t.Fatalf("mkdir witness dir: %v", err)
 	}
 	if err := os.MkdirAll(mayorBeadsDir, 0755); err != nil {
 		t.Fatalf("mkdir mayor beads dir: %v", err)
+	}
+	if err := os.MkdirAll(townBeadsDir, 0755); err != nil {
+		t.Fatalf("mkdir town beads dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(townBeadsDir, "metadata.json"), []byte(`{"dolt_database":"hq"}`), 0644); err != nil {
+		t.Fatalf("write town metadata: %v", err)
 	}
 
 	ctx := RoleContext{
@@ -1177,8 +1184,14 @@ func TestEnsureBeadsRedirect_WitnessCreatesRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read redirect: %v", err)
 	}
-	if got, want := string(content), "../mayor/rig/.beads\n"; got != want {
+	if got, want := string(content), "../../.beads\n"; got != want {
 		t.Fatalf("redirect content = %q, want %q", got, want)
+	}
+	if got := beads.ResolveBeadsDir(witnessDir); got != townBeadsDir {
+		t.Fatalf("Witness bd context resolves to %q, want HQ beads %q", got, townBeadsDir)
+	}
+	if got := beads.DatabaseNameFromMetadata(beads.ResolveBeadsDir(witnessDir)); got != "hq" {
+		t.Fatalf("Witness bd database = %q, want hq", got)
 	}
 }
 

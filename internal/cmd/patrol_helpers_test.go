@@ -126,6 +126,82 @@ func TestAutoSpawnPatrol_RefinerySafetyStoppedSkipsWispCreate(t *testing.T) {
 	}
 }
 
+func TestAutoSpawnPatrol_CreatesPinnedRootWithoutFormulaCooking(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mock bd script uses POSIX shell")
+	}
+
+	townRoot := t.TempDir()
+	beadsDir := filepath.Join(townRoot, ".beads")
+	if err := os.MkdirAll(filepath.Join(townRoot, "gastown"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(`{"dolt_database":"hq"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	logPath := filepath.Join(binDir, "bd.log")
+	script := `#!/bin/sh
+printf '%s|%s\n' "$BEADS_DOLT_SERVER_DATABASE" "$*" >> "` + logPath + `"
+case " $* " in
+  *" create "*)
+    printf '%s\n' 'hq-wisp-new1'
+    ;;
+  *" list "*)
+    printf '%s\n' '[]'
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BEADS_DOLT_SERVER_DATABASE", "stale")
+
+	id, err := autoSpawnPatrol(PatrolConfig{
+		RoleName:      "witness",
+		PatrolMolName: constants.MolWitnessPatrol,
+		BeadsDir:      townRoot,
+		Assignee:      "gastown/witness",
+	})
+	if err != nil {
+		t.Fatalf("autoSpawnPatrol: %v", err)
+	}
+	if id != "hq-wisp-new1" {
+		t.Fatalf("autoSpawnPatrol ID = %q, want hq-wisp-new1", id)
+	}
+
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(logData)
+	if strings.Contains(log, "mol wisp") {
+		t.Fatalf("root-only patrol must not invoke formula cooking:\n%s", log)
+	}
+	for _, want := range []string{
+		"hq|create ",
+		"--ephemeral",
+		"--type=molecule",
+		"--wisp-type=patrol",
+		"--title=mol-witness-patrol",
+		"hq|update hq-wisp-new1 --status=hooked --assignee=gastown/witness",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("bd log missing %q:\n%s", want, log)
+		}
+	}
+	for _, line := range strings.Split(strings.TrimSpace(log), "\n") {
+		if !strings.HasPrefix(line, "hq|") {
+			t.Fatalf("bd command was not pinned to canonical HQ database: %q", line)
+		}
+	}
+}
+
 func setupRefinerySafetyStopTown(t *testing.T) string {
 	t.Helper()
 	townRoot := t.TempDir()

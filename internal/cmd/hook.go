@@ -503,26 +503,30 @@ func runHookShow(cmd *cobra.Command, args []string) error {
 	}
 
 	b := beads.New(workDir)
-	hookedBeads, err := listAssignedActiveWork(b, target)
-	if err != nil {
-		return fmt.Errorf("listing active hook work: %w", err)
-	}
+	var hookedBeads []*beads.Issue
 
 	// If nothing found in local beads, also check town beads for hooked convoys.
 	// Convoys (hq-cv-*) are stored in town beads (~/gt/.beads) and any agent
 	// can hook them for convoy-driver mode.
-	if len(hookedBeads) == 0 {
-		townRoot, err := findTownRoot()
-		if err == nil && townRoot != "" {
-			// Check town beads for hooked items
-			townBeadsDir := filepath.Join(townRoot, ".beads")
-			if _, err := os.Stat(townBeadsDir); err == nil {
-				townBeads := beads.New(townBeadsDir)
-				if townWork, err := listAssignedActiveWork(townBeads, target); err == nil && len(townWork) > 0 {
-					hookedBeads = townWork
-				}
-			}
+	townRoot, townErr := findTownRoot()
+	if townErr == nil && townRoot != "" {
+		townBeadsDir := filepath.Join(townRoot, ".beads")
+		if _, statErr := os.Stat(townBeadsDir); statErr == nil {
+			townBeads := beads.New(townBeadsDir)
+			hookedBeads, err = listAssignedActiveWorkWithFallback(b, townBeads, target)
+		} else {
+			hookedBeads, err = listAssignedActiveWork(b, target)
+		}
+	} else {
+		hookedBeads, err = listAssignedActiveWork(b, target)
+	}
+	if err != nil {
+		return fmt.Errorf("listing active hook work: %w", err)
+	}
 
+	if len(hookedBeads) == 0 {
+		if townErr == nil && townRoot != "" {
+			// Check town beads for hooked items
 			// If still nothing found and town-level role, scan all rigs
 			if len(hookedBeads) == 0 && isTownLevelRole(target) {
 				hookedBeads = scanAllRigsForHookedBeads(townRoot, target)

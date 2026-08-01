@@ -55,6 +55,26 @@ func listAssignedActiveWork(b *beads.Beads, assignee string) ([]*beads.Issue, er
 	return nil, nil
 }
 
+// listAssignedActiveWorkWithFallback queries the primary and fallback stores
+// independently. Work found in the fallback is authoritative even if the
+// primary query failed transiently; otherwise a primary error is preserved so
+// callers do not mistake an incomplete lookup for an empty hook.
+func listAssignedActiveWorkWithFallback(primary, fallback *beads.Beads, assignee string) ([]*beads.Issue, error) {
+	primaryWork, primaryErr := listAssignedActiveWork(primary, assignee)
+	if len(primaryWork) > 0 {
+		return primaryWork, nil
+	}
+
+	fallbackWork, fallbackErr := listAssignedActiveWork(fallback, assignee)
+	if fallbackErr == nil && len(fallbackWork) > 0 {
+		return fallbackWork, nil
+	}
+	if primaryErr != nil {
+		return nil, primaryErr
+	}
+	return primaryWork, nil
+}
+
 func listAssignedActiveWorkAcrossStatuses(b *beads.Beads, assignee string) ([]*beads.Issue, error) {
 	var assigned []*beads.Issue
 	for _, status := range activeWorkStatuses() {
