@@ -1028,9 +1028,73 @@ type RecoveryStatus struct {
 	Diagnostics          []string              `json:"diagnostics,omitempty"`
 	RecoveryActions      []string              `json:"recovery_actions,omitempty"`
 	Reconciled           bool                  `json:"reconciled,omitempty"`
+	AgentLookup          RecoveryLookupStatus  `json:"agent_lookup"`
 }
 
 func runPolecatCheckRecovery(cmd *cobra.Command, args []string) error {
+	err := runPolecatCheckRecoveryImpl(cmd, args)
+	if err == nil || !polecatCheckRecoveryJSON {
+		return err
+	}
+
+	target := ""
+	if len(args) > 0 {
+		target = args[0]
+	}
+	rigName, polecatName, _ := parseAddress(target)
+	failure := RecoveryCommandFailure{
+		Rig:     rigName,
+		Polecat: polecatName,
+		Verdict: "ERROR",
+		Error: RecoveryFailureDetail{
+			Code:    classifyRecoveryCommandError(err),
+			Message: err.Error(),
+		},
+	}
+	enc := json.NewEncoder(cmd.OutOrStdout())
+	enc.SetIndent("", "  ")
+	if encodeErr := enc.Encode(failure); encodeErr != nil {
+		return encodeErr
+	}
+	return NewSilentExit(1)
+}
+
+type RecoveryLookupStatus struct {
+	Status  string `json:"status"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+type RecoveryFailureDetail struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type RecoveryCommandFailure struct {
+	Rig     string                `json:"rig,omitempty"`
+	Polecat string                `json:"polecat,omitempty"`
+	Verdict string                `json:"verdict"`
+	Error   RecoveryFailureDetail `json:"error"`
+}
+
+func classifyRecoveryCommandError(err error) string {
+	if err == nil {
+		return "recovery_check_failed"
+	}
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "invalid address"):
+		return "invalid_target"
+	case strings.Contains(message, "not found"):
+		return "polecat_not_found"
+	case strings.Contains(message, "timed out"), strings.Contains(message, "deadline exceeded"):
+		return "recovery_check_timeout"
+	default:
+		return "recovery_check_failed"
+	}
+}
+
+func runPolecatCheckRecoveryImpl(cmd *cobra.Command, args []string) error {
 	rigName, polecatName, err := parseAddress(args[0])
 	if err != nil {
 		return err
@@ -1055,10 +1119,11 @@ func runPolecatCheckRecovery(cmd *cobra.Command, args []string) error {
 	agentIssue, fields, err := bd.GetAgentBead(agentBeadID)
 
 	status := RecoveryStatus{
-		Rig:     rigName,
-		Polecat: polecatName,
-		Branch:  p.Branch,
-		Issue:   p.Issue,
+		Rig:         rigName,
+		Polecat:     polecatName,
+		Branch:      p.Branch,
+		Issue:       p.Issue,
+		AgentLookup: recoveryAgentLookupStatus(agentBeadID, fields, err),
 	}
 	beadTerminal := isAssignedBeadTerminal(bd, status.Issue)
 	workTerminal := beadTerminal
@@ -1170,7 +1235,7 @@ func runPolecatCheckRecovery(cmd *cobra.Command, args []string) error {
 
 	// JSON output
 	if polecatCheckRecoveryJSON {
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(cmd.OutOrStdout())
 		enc.SetIndent("", "  ")
 		return enc.Encode(status)
 	}
@@ -1232,6 +1297,16 @@ func runPolecatCheckRecovery(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+func recoveryAgentLookupStatus(agentBeadID string, fields *beads.AgentFields, err error) RecoveryLookupStatus {
+	if err == nil && fields != nil {
+		return RecoveryLookupStatus{Status: "healthy"}
+	}
+	if err == nil || errors.Is(err, beads.ErrNotFound) {
+		return RecoveryLookupStatus{Status: "degraded", Code: "agent_record_missing", Message: agentBeadID}
+	}
+	return RecoveryLookupStatus{Status: "degraded", Code: "agent_lookup_failed", Message: err.Error()}
 }
 
 func applyGitStateToWorkstateInput(input *polecat.WorkstateInput, worktreePath string, gitState *GitState, gitErr error) {

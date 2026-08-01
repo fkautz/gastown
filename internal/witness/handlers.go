@@ -750,7 +750,20 @@ func nudgeRefinery(townRoot, rigName string) error {
 }
 
 var slotOpenRecoveryCheck = func(workDir, rigName, polecatName string) (string, error) {
-	return util.ExecWithOutput(workDir, "gt", "polecat", "check-recovery", rigName+"/"+polecatName, "--json", "--reconcile-cleanup")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "gt", "polecat", "check-recovery", rigName+"/"+polecatName, "--json", "--reconcile-cleanup")
+	cmd.Dir = workDir
+	util.SetDetachedProcessGroup(cmd)
+	output, err := cmd.CombinedOutput()
+	trimmed := strings.TrimSpace(string(output))
+	if ctx.Err() == context.DeadlineExceeded {
+		return trimmed, fmt.Errorf("recovery_check_timeout: check-recovery timed out after 30s")
+	}
+	if err != nil {
+		return trimmed, fmt.Errorf("recovery_check_failed: %w", err)
+	}
+	return trimmed, nil
 }
 
 type slotOpenSchedulerStatus struct {
@@ -852,20 +865,39 @@ func runGTForSlotOpen(townRoot string, args ...string) (string, error) {
 
 func shouldNotifyMayorSlotOpen(workDir, rigName, polecatName string) (bool, string) {
 	output, err := slotOpenRecoveryCheck(workDir, rigName, polecatName)
-	if err != nil {
-		return false, fmt.Sprintf("check-recovery failed: %v", err)
-	}
-
 	var status struct {
 		Verdict  string   `json:"verdict"`
 		Blockers []string `json:"blockers,omitempty"`
+		Error    *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error,omitempty"`
 	}
 	jsonOutput := strings.TrimSpace(output)
 	if idx := strings.Index(jsonOutput, "{"); idx > 0 {
 		jsonOutput = jsonOutput[idx:]
 	}
+	if jsonOutput == "" {
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "timeout") {
+			return false, "check-recovery error=recovery_check_timeout"
+		}
+		return false, "check-recovery error=empty_response"
+	}
 	if err := json.Unmarshal([]byte(jsonOutput), &status); err != nil {
-		return false, fmt.Sprintf("check-recovery json parse failed: %v", err)
+		return false, fmt.Sprintf("check-recovery error=invalid_json: %v", err)
+	}
+	if status.Error != nil || status.Verdict == "ERROR" {
+		code := "recovery_check_failed"
+		if status.Error != nil && status.Error.Code != "" {
+			code = status.Error.Code
+		}
+		return false, "check-recovery error=" + code
+	}
+	if err != nil {
+		return false, fmt.Sprintf("check-recovery error=command_failed: %v", err)
+	}
+	if status.Verdict == "" {
+		return false, "check-recovery error=missing_verdict"
 	}
 	if status.Verdict != "SAFE_TO_NUKE" {
 		reason := "check-recovery verdict=" + status.Verdict

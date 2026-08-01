@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -25,35 +26,45 @@ var (
 
 // HealthReport is the machine-readable output of gt health --json.
 type HealthReport struct {
-	Timestamp string              `json:"timestamp"`
-	Server    *ServerHealth       `json:"server"`
-	Databases []DatabaseHealth    `json:"databases"`
-	Pollution []PollutionRecord   `json:"pollution,omitempty"`
-	Backups   *BackupHealth       `json:"backups"`
-	Processes *ProcessHealth      `json:"processes"`
-	Orphans   []OrphanDB          `json:"orphans,omitempty"`
+	Timestamp              string            `json:"timestamp"`
+	Server                 *ServerHealth     `json:"server"`
+	Databases              []DatabaseHealth  `json:"databases"`
+	DatabaseDiscoveryError *HealthFailure    `json:"database_discovery_error,omitempty"`
+	Pollution              []PollutionRecord `json:"pollution,omitempty"`
+	Backups                *BackupHealth     `json:"backups"`
+	Processes              *ProcessHealth    `json:"processes"`
+	Orphans                []OrphanDB        `json:"orphans,omitempty"`
 }
 
 type ServerHealth struct {
-	Running            bool    `json:"running"`
-	PID                int     `json:"pid,omitempty"`
-	Port               int     `json:"port,omitempty"`
-	LatencyMs          int64   `json:"latency_ms,omitempty"`
-	Connections        int     `json:"connections,omitempty"`
-	MaxConnections     int     `json:"max_connections,omitempty"`
-	DiskUsageBytes     int64   `json:"disk_usage_bytes,omitempty"`
-	DiskUsageHuman     string  `json:"disk_usage_human,omitempty"`
-	LastCommitAgeSec   float64 `json:"last_commit_age_seconds,omitempty"`
-	LastCommitDB       string  `json:"last_commit_db,omitempty"`
+	Running          bool     `json:"running"`
+	Healthy          bool     `json:"healthy"`
+	PID              int      `json:"pid,omitempty"`
+	Port             int      `json:"port,omitempty"`
+	LatencyMs        int64    `json:"latency_ms,omitempty"`
+	Connections      int      `json:"connections,omitempty"`
+	MaxConnections   int      `json:"max_connections,omitempty"`
+	DiskUsageBytes   int64    `json:"disk_usage_bytes,omitempty"`
+	DiskUsageHuman   string   `json:"disk_usage_human,omitempty"`
+	LastCommitAgeSec float64  `json:"last_commit_age_seconds,omitempty"`
+	LastCommitDB     string   `json:"last_commit_db,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
 }
 
 type DatabaseHealth struct {
-	Name       string `json:"name"`
-	Issues     int    `json:"issues"`
-	OpenIssues int    `json:"open_issues"`
-	Wisps      int    `json:"wisps"`
-	OpenWisps  int    `json:"open_wisps"`
-	Commits    int    `json:"commits"`
+	Name       string         `json:"name"`
+	Status     string         `json:"status"`
+	Error      *HealthFailure `json:"error,omitempty"`
+	Issues     int            `json:"issues"`
+	OpenIssues int            `json:"open_issues"`
+	Wisps      int            `json:"wisps"`
+	OpenWisps  int            `json:"open_wisps"`
+	Commits    int            `json:"commits"`
+}
+
+type HealthFailure struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 type PollutionRecord struct {
@@ -64,12 +75,12 @@ type PollutionRecord struct {
 }
 
 type BackupHealth struct {
-	DoltFreshness  string `json:"dolt_freshness,omitempty"`
-	DoltAgeSeconds int    `json:"dolt_age_seconds,omitempty"`
-	DoltStale      bool   `json:"dolt_stale"`
-	JSONLFreshness string `json:"jsonl_freshness,omitempty"`
-	JSONLAgeSeconds int   `json:"jsonl_age_seconds,omitempty"`
-	JSONLStale     bool   `json:"jsonl_stale"`
+	DoltFreshness   string `json:"dolt_freshness,omitempty"`
+	DoltAgeSeconds  int    `json:"dolt_age_seconds,omitempty"`
+	DoltStale       bool   `json:"dolt_stale"`
+	JSONLFreshness  string `json:"jsonl_freshness,omitempty"`
+	JSONLAgeSeconds int    `json:"jsonl_age_seconds,omitempty"`
+	JSONLStale      bool   `json:"jsonl_stale"`
 }
 
 type ProcessHealth struct {
@@ -119,12 +130,21 @@ func runHealth(cmd *cobra.Command, args []string) error {
 
 	// 2. Databases (only if server is running)
 	if report.Server.Running {
-		report.Databases = checkDatabaseHealth(report.Server.Port)
-	}
-
-	// 3. Pollution scan
-	if report.Server.Running {
-		report.Pollution = checkPollution(report.Server.Port)
+		databaseNames, missingDatabases, discoveryErr := healthDatabaseNames(townRoot, report.Server.Port)
+		if discoveryErr != nil {
+			report.DatabaseDiscoveryError = &HealthFailure{Code: "database_discovery_failed", Message: discoveryErr.Error()}
+		} else {
+			report.Databases = checkDatabaseHealth(report.Server.Port, databaseNames)
+			for _, name := range missingDatabases {
+				report.Databases = append(report.Databases, DatabaseHealth{
+					Name:   name,
+					Status: "degraded",
+					Error:  &HealthFailure{Code: "database_not_served", Message: "configured database is not present in the Dolt server catalog"},
+				})
+			}
+			sort.Slice(report.Databases, func(i, j int) bool { return report.Databases[i].Name < report.Databases[j].Name })
+			report.Pollution = checkPollution(report.Server.Port, databaseNames)
+		}
 	}
 
 	// 4. Backups
@@ -156,6 +176,7 @@ func checkServerHealth(townRoot string) *ServerHealth {
 	}
 
 	sh.Running = true
+	sh.Healthy = true
 	sh.PID = pid
 
 	state, err := doltserver.LoadState(townRoot)
@@ -164,6 +185,8 @@ func checkServerHealth(townRoot string) *ServerHealth {
 	}
 
 	metrics := doltserver.GetHealthMetrics(townRoot)
+	sh.Healthy = metrics.Healthy
+	sh.Warnings = metrics.Warnings
 	sh.LatencyMs = metrics.QueryLatency.Milliseconds()
 	sh.Connections = metrics.Connections
 	sh.MaxConnections = metrics.MaxConnections
@@ -177,12 +200,57 @@ func checkServerHealth(townRoot string) *ServerHealth {
 	return sh
 }
 
-func checkDatabaseHealth(port int) []DatabaseHealth {
-	productionDBs := []string{"hq", "gt", "mo"}
+var (
+	collectHealthDatabaseOwners = doltserver.CollectDatabaseOwners
+	verifyHealthDatabases       = func(townRoot string, port int, expected []string) ([]string, []string, error) {
+		config := doltserver.DefaultConfig(townRoot)
+		config.Port = port
+		return doltserver.VerifyExpectedDatabasesAtConfig(config, expected)
+	}
+)
+
+// healthDatabaseNames intersects configured production databases with the live
+// server catalog. This ensures health probes never select a legacy, missing, or
+// orphan database merely because its name is known locally. Configured names
+// absent from the catalog are returned separately so callers can report them
+// without issuing a COM_INIT_DB request for a database that is not served.
+func healthDatabaseNames(townRoot string, port int) (available, missing []string, err error) {
+	var expected []string
+	for name := range collectHealthDatabaseOwners(townRoot) {
+		name = strings.TrimSpace(name)
+		if name == "" || doltserver.IsSystemDatabase(name) {
+			continue
+		}
+		expected = append(expected, name)
+	}
+	sort.Strings(expected)
+	if len(expected) == 0 {
+		return nil, nil, nil
+	}
+
+	servedNames, _, err := verifyHealthDatabases(townRoot, port, expected)
+	if err != nil {
+		return nil, nil, err
+	}
+	served := make(map[string]bool, len(servedNames))
+	for _, name := range servedNames {
+		served[strings.TrimSpace(name)] = true
+	}
+	for _, name := range expected {
+		if served[name] {
+			available = append(available, name)
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	return available, missing, nil
+}
+
+func checkDatabaseHealth(port int, databaseNames []string) []DatabaseHealth {
 	var results []DatabaseHealth
 
-	for _, dbName := range productionDBs {
-		dh := DatabaseHealth{Name: dbName}
+	for _, dbName := range databaseNames {
+		dh := DatabaseHealth{Name: dbName, Status: "healthy"}
 
 		// wa-d6f: socket-first DSN (TCP fallback) to avoid TIME_WAIT churn
 		// from short-lived gt-CLI calls into Dolt.
@@ -193,22 +261,36 @@ func checkDatabaseHealth(port int) []DatabaseHealth {
 		})
 		db, err := sql.Open("mysql", dsn)
 		if err != nil {
+			dh.Status = "degraded"
+			dh.Error = &HealthFailure{Code: "database_open_failed", Message: err.Error()}
 			results = append(results, dh)
 			continue
 		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		db.SetConnMaxLifetime(15 * time.Second)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		query := func(statement string, dest any) {
+			if dh.Error != nil {
+				return
+			}
+			if err := db.QueryRowContext(ctx, statement).Scan(dest); err != nil {
+				dh.Status = "degraded"
+				dh.Error = &HealthFailure{Code: "database_query_failed", Message: err.Error()}
+			}
+		}
 
 		// Issue counts
-		_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM issues").Scan(&dh.Issues)
-		_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM issues WHERE status IN ('open','in_progress')").Scan(&dh.OpenIssues)
+		query("SELECT COUNT(*) FROM issues", &dh.Issues)
+		query("SELECT COUNT(*) FROM issues WHERE status IN ('open','in_progress')", &dh.OpenIssues)
 
 		// Wisp counts
-		_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM wisps").Scan(&dh.Wisps)
-		_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM wisps WHERE status IN ('open','hooked','in_progress')").Scan(&dh.OpenWisps)
+		query("SELECT COUNT(*) FROM wisps", &dh.Wisps)
+		query("SELECT COUNT(*) FROM wisps WHERE status IN ('open','hooked','in_progress')", &dh.OpenWisps)
 
 		// Commit count
-		_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dolt_log").Scan(&dh.Commits)
+		query("SELECT COUNT(*) FROM dolt_log", &dh.Commits)
 
 		cancel()
 		db.Close()
@@ -218,8 +300,7 @@ func checkDatabaseHealth(port int) []DatabaseHealth {
 	return results
 }
 
-func checkPollution(port int) []PollutionRecord {
-	productionDBs := []string{"hq", "gt", "mo"}
+func checkPollution(port int, databaseNames []string) []PollutionRecord {
 	var records []PollutionRecord
 
 	// Known pollution patterns to check in the issues table.
@@ -236,7 +317,7 @@ func checkPollution(port int) []PollutionRecord {
 		{"id LIKE 'test%'", "test ID prefix"},
 	}
 
-	for _, dbName := range productionDBs {
+	for _, dbName := range databaseNames {
 		// wa-d6f: socket-first DSN (TCP fallback) — same rationale as above.
 		dsn := buildDoltDSN("root", port, dbName, dsnOpts{
 			ParseTime:   true,
