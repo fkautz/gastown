@@ -2477,9 +2477,16 @@ func runPolecatPoolInit(cmd *cobra.Command, args []string) error {
 		// readable by the next UpdateAgentState query, surfacing as "issue not
 		// found". Retries with backoff close that window — same pattern as
 		// SetAgentStateWithRetry's other call site in polecat_spawn.go.
-		if stateErr := mgr.SetAgentStateWithRetry(name, "idle"); stateErr != nil {
+		stateErr := mgr.SetAgentStateWithRetry(name, "idle")
+		cleanupErr := mgr.SetAgentCleanupStatusWithRetry(name, polecat.CleanupClean)
+		switch {
+		case stateErr != nil && cleanupErr != nil:
+			fmt.Printf(" %s (created but couldn't persist idle state: %v; cleanup state: %v)\n", style.Warning.Render("⚠"), stateErr, cleanupErr)
+		case stateErr != nil:
 			fmt.Printf(" %s (created but couldn't set idle state: %v)\n", style.Warning.Render("⚠"), stateErr)
-		} else {
+		case cleanupErr != nil:
+			fmt.Printf(" %s (created but couldn't mark cleanup state clean: %v)\n", style.Warning.Render("⚠"), cleanupErr)
+		default:
 			fmt.Printf(" %s (%s)\n", style.Success.Render("✓"), style.Dim.Render(p.ClonePath))
 		}
 		created++

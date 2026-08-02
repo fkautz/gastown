@@ -389,6 +389,34 @@ func (m *Manager) SetAgentStateWithRetry(name string, state string) error {
 	return fmt.Errorf("setting agent state after %d attempts: %w", doltStateRetries, lastErr)
 }
 
+// SetAgentCleanupStatus updates the durable cleanup state for a polecat.
+func (m *Manager) SetAgentCleanupStatus(name string, status CleanupStatus) error {
+	agentID := m.agentBeadID(name)
+	return m.agentBeads().UpdateAgentCleanupStatus(agentID, string(status))
+}
+
+// SetAgentCleanupStatusWithRetry closes the brief visibility window after a
+// freshly-created agent bead is committed, matching SetAgentStateWithRetry.
+func (m *Manager) SetAgentCleanupStatusWithRetry(name string, status CleanupStatus) error {
+	var lastErr error
+	for attempt := 1; attempt <= doltStateRetries; attempt++ {
+		err := m.SetAgentCleanupStatus(name, status)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if isDoltConfigError(err) {
+			return fmt.Errorf("setting agent cleanup status failed (DB not initialized — not retrying): %w", err)
+		}
+		if attempt < doltStateRetries {
+			backoff := doltBackoff(attempt)
+			style.PrintWarning("SetAgentCleanupStatus attempt %d failed, retrying in %v: %v", attempt, backoff, err)
+			time.Sleep(backoff)
+		}
+	}
+	return fmt.Errorf("setting agent cleanup status after %d attempts: %w", doltStateRetries, lastErr)
+}
+
 // assigneeID returns the beads assignee identifier for a polecat.
 // Format: "rig/polecats/polecatName" (e.g., "gastown/polecats/Toast")
 func (m *Manager) assigneeID(name string) string {
