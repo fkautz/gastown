@@ -151,7 +151,13 @@ for arg in "$@"; do
   esac
 done
 case "$cmd" in
-  init|config|update|slot|reopen|migrate)
+  update)
+    if [ -n "$TEST_BD_UPDATE_BODY" ]; then
+      cat > "$TEST_BD_UPDATE_BODY"
+    fi
+    exit 0
+    ;;
+  init|config|slot|reopen|migrate)
     exit 0
     ;;
   create)
@@ -275,6 +281,28 @@ func setupCanonicalBranchManagerTest(t *testing.T) (*Manager, string) {
 
 	r := &rig.Rig{Name: "rig", Path: root}
 	return NewManager(r, git.NewGit(root), nil), mayorRig
+}
+
+func TestSetAgentIdleCleanWithRetryPersistsCompleteInitialState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script bd stub not supported on Windows")
+	}
+
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+	updateBody := filepath.Join(t.TempDir(), "agent-description")
+	t.Setenv("TEST_BD_UPDATE_BODY", updateBody)
+
+	if err := mgr.SetAgentIdleCleanWithRetry("toast"); err != nil {
+		t.Fatalf("SetAgentIdleCleanWithRetry: %v", err)
+	}
+	body, err := os.ReadFile(updateBody)
+	if err != nil {
+		t.Fatalf("read persisted agent description: %v", err)
+	}
+	fields := beads.ParseAgentFields(string(body))
+	if fields.AgentState != "idle" || fields.CleanupStatus != string(CleanupClean) {
+		t.Fatalf("persisted fields = agent_state=%q cleanup_status=%q, want idle/clean", fields.AgentState, fields.CleanupStatus)
+	}
 }
 
 func createStalePolecatCommit(t *testing.T, repoPath, startPoint, branchName string) string {

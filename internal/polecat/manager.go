@@ -389,6 +389,34 @@ func (m *Manager) SetAgentStateWithRetry(name string, state string) error {
 	return fmt.Errorf("setting agent state after %d attempts: %w", doltStateRetries, lastErr)
 }
 
+// SetAgentIdleCleanWithRetry records the complete initial state of a newly
+// created pool slot. Pool slots have no worktree changes to recover, so both
+// fields must be durable before the slot can safely be reused after a reload.
+func (m *Manager) SetAgentIdleCleanWithRetry(name string) error {
+	agentID := m.agentBeadID(name)
+	state := "idle"
+	cleanup := string(CleanupClean)
+	updates := beads.AgentFieldUpdates{AgentState: &state, CleanupStatus: &cleanup}
+
+	var lastErr error
+	for attempt := 1; attempt <= doltStateRetries; attempt++ {
+		err := m.agentBeads().UpdateAgentDescriptionFields(agentID, updates)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if isDoltConfigError(err) {
+			return fmt.Errorf("setting initial agent state failed (DB not initialized — not retrying): %w", err)
+		}
+		if attempt < doltStateRetries {
+			backoff := doltBackoff(attempt)
+			style.PrintWarning("SetAgentIdleClean attempt %d failed, retrying in %v: %v", attempt, backoff, err)
+			time.Sleep(backoff)
+		}
+	}
+	return fmt.Errorf("setting initial agent state after %d attempts: %w", doltStateRetries, lastErr)
+}
+
 // assigneeID returns the beads assignee identifier for a polecat.
 // Format: "rig/polecats/polecatName" (e.g., "gastown/polecats/Toast")
 func (m *Manager) assigneeID(name string) string {
