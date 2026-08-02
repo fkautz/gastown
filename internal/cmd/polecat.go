@@ -2391,22 +2391,14 @@ func runPolecatPoolInit(cmd *cobra.Command, args []string) error {
 	created := 0
 	for _, name := range namesToCreate {
 		fmt.Printf("  %s Creating %s...", style.Dim.Render("→"), name)
-		p, addErr := mgr.Add(name)
+		p, addErr := mgr.AddWithOptions(name, poolInitAddOptions())
 		if addErr != nil {
 			fmt.Printf(" %s %v\n", style.Warning.Render("FAILED"), addErr)
 			continue
 		}
-		// Set agent state to idle (polecat was created without work).
-		// Use the retry variant: createAgentBeadWithRetry above leaves a brief
-		// Dolt MVCC visibility window where the just-committed bead isn't yet
-		// readable by the next UpdateAgentState query, surfacing as "issue not
-		// found". Retries with backoff close that window — same pattern as
-		// SetAgentStateWithRetry's other call site in polecat_spawn.go.
-		if stateErr := mgr.SetAgentStateWithRetry(name, "idle"); stateErr != nil {
-			fmt.Printf(" %s (created but couldn't set idle state: %v)\n", style.Warning.Render("⚠"), stateErr)
-		} else {
-			fmt.Printf(" %s (%s)\n", style.Success.Render("✓"), style.Dim.Render(p.ClonePath))
-		}
+		// Fresh pool members have no assigned work, so persist their idle and clean
+		// lifecycle state atomically with their agent bead creation.
+		fmt.Printf(" %s (%s)\n", style.Success.Render("✓"), style.Dim.Render(p.ClonePath))
 		created++
 	}
 
@@ -2433,4 +2425,11 @@ func existingNamesList(polecats []*polecat.Polecat) []string {
 		names[i] = p.Name
 	}
 	return names
+}
+
+func poolInitAddOptions() polecat.AddOptions {
+	return polecat.AddOptions{
+		InitialAgentState:    "idle",
+		InitialCleanupStatus: polecat.CleanupClean,
+	}
 }

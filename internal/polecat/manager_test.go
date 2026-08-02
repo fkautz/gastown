@@ -37,6 +37,25 @@ func TestHasSubmittableWorkForWorkstateUsesBranchTargetStatus(t *testing.T) {
 	}
 }
 
+func TestAgentFieldsForAddDefaultsAndPoolInitialization(t *testing.T) {
+	t.Run("ordinary spawn retains unknown cleanup state", func(t *testing.T) {
+		fields := agentFieldsForAdd("gastown", AddOptions{HookBead: "gt-work"})
+		if fields.AgentState != "spawning" || fields.CleanupStatus != "" || fields.HookBead != "gt-work" {
+			t.Fatalf("ordinary fields = %+v, want spawning state, empty cleanup, and hook", fields)
+		}
+	})
+
+	t.Run("pool initialization persists idle clean state", func(t *testing.T) {
+		fields := agentFieldsForAdd("gastown", AddOptions{
+			InitialAgentState:    "idle",
+			InitialCleanupStatus: CleanupClean,
+		})
+		if fields.AgentState != "idle" || fields.CleanupStatus != string(CleanupClean) || fields.HookBead != "" {
+			t.Fatalf("pool fields = %+v, want idle state, clean cleanup, and no hook", fields)
+		}
+	})
+}
+
 func setupManagerSquashPreservedRepo(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()

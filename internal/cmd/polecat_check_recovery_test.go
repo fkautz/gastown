@@ -39,6 +39,34 @@ type fakeCleanupUpdater struct {
 	calls  int
 }
 
+func TestPoolInitFreshLifecycleIsSafeWhileLegacyStatesBlockRecovery(t *testing.T) {
+	opts := poolInitAddOptions()
+	if opts.InitialAgentState != "idle" || opts.InitialCleanupStatus != polecat.CleanupClean {
+		t.Fatalf("poolInitAddOptions() = %+v, want idle and clean", opts)
+	}
+
+	tests := []struct {
+		name    string
+		cleanup polecat.CleanupStatus
+		verdict string
+	}{
+		{name: "fresh pool polecat", cleanup: opts.InitialCleanupStatus, verdict: polecat.WorkstateVerdictSafeToNuke},
+		{name: "legacy missing cleanup", cleanup: "", verdict: polecat.WorkstateVerdictNeedsRecovery},
+		{name: "legacy dirty cleanup", cleanup: polecat.CleanupUncommitted, verdict: polecat.WorkstateVerdictNeedsRecovery},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			disposition := polecat.DecideWorkstate(polecat.WorkstateInput{
+				State:         polecat.StateIdle,
+				CleanupStatus: tt.cleanup,
+			})
+			if disposition.Verdict != tt.verdict {
+				t.Fatalf("DecideWorkstate() verdict = %q, want %q", disposition.Verdict, tt.verdict)
+			}
+		})
+	}
+}
+
 func (f *fakeCleanupUpdater) UpdateAgentCleanupStatus(id string, cleanupStatus string) error {
 	f.calls++
 	f.id = id

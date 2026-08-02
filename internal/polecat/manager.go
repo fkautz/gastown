@@ -531,14 +531,30 @@ func (m *Manager) exists(name string) bool {
 
 // AddOptions configures polecat creation.
 type AddOptions struct {
-	HookBead   string // Bead ID to set as hook_bead at spawn time (atomic assignment)
-	BaseBranch string // Override base branch for worktree (e.g., "origin/integration/gt-epic")
+	HookBead             string        // Bead ID to set as hook_bead at spawn time (atomic assignment)
+	BaseBranch           string        // Override base branch for worktree (e.g., "origin/integration/gt-epic")
+	InitialAgentState    string        // Optional state persisted atomically when creating the agent bead.
+	InitialCleanupStatus CleanupStatus // Optional cleanup status persisted atomically when creating the agent bead.
 	// ResumeBranch reuses an existing branch (typically a PR head) for the polecat
 	// worktree instead of creating a fresh polecat/<name>/<bead>+<ts> branch (gh#3602).
 	// When set, the polecat's branch IS this branch — pushes go back to the same ref,
 	// updating the existing PR. Mutually exclusive with BaseBranch (resume implies its
 	// own start point). When empty, normal fresh-branch behavior is used.
 	ResumeBranch string
+}
+
+func agentFieldsForAdd(rigName string, opts AddOptions) *beads.AgentFields {
+	state := "spawning"
+	if opts.InitialAgentState != "" {
+		state = opts.InitialAgentState
+	}
+	return &beads.AgentFields{
+		RoleType:      "polecat",
+		Rig:           rigName,
+		AgentState:    state,
+		CleanupStatus: string(opts.InitialCleanupStatus),
+		HookBead:      opts.HookBead,
+	}
 }
 
 // Add creates a new polecat as a git worktree from the repo base.
@@ -848,12 +864,7 @@ func (m *Manager) addWithOptionsLocked(name string, opts AddOptions, polecatDir 
 	}
 
 	agentID := m.agentBeadID(name)
-	if err = m.createAgentBeadWithRetry(agentID, &beads.AgentFields{
-		RoleType:   "polecat",
-		Rig:        m.rig.Name,
-		AgentState: "spawning",
-		HookBead:   opts.HookBead,
-	}); err != nil {
+	if err = m.createAgentBeadWithRetry(agentID, agentFieldsForAdd(m.rig.Name, opts)); err != nil {
 		cleanupOnError()
 		return nil, fmt.Errorf("agent bead required for polecat tracking: %w", err)
 	}
@@ -1082,12 +1093,7 @@ func (m *Manager) AddWithOptions(name string, opts AddOptions) (_ *Polecat, retE
 	// Uses CreateOrReopenAgentBead to handle re-spawning with same name (GH #332).
 	// Retries with backoff — a polecat without an agent bead is untrackable (gt-94llt7).
 	agentID := m.agentBeadID(name)
-	if err = m.createAgentBeadWithRetry(agentID, &beads.AgentFields{
-		RoleType:   "polecat",
-		Rig:        m.rig.Name,
-		AgentState: "spawning",
-		HookBead:   opts.HookBead, // Set atomically at spawn time
-	}); err != nil {
+	if err = m.createAgentBeadWithRetry(agentID, agentFieldsForAdd(m.rig.Name, opts)); err != nil {
 		// Hard fail — an untrackable polecat is worse than no polecat
 		cleanupOnError()
 		return nil, fmt.Errorf("agent bead required for polecat tracking: %w", err)
