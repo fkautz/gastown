@@ -2,13 +2,16 @@ package cmd
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/constants"
 	"github.com/steveyegge/gastown/internal/events"
+	"github.com/steveyegge/gastown/internal/lock"
 	"github.com/steveyegge/gastown/internal/nudge"
 	"github.com/steveyegge/gastown/internal/style"
 	"github.com/steveyegge/gastown/internal/workspace"
@@ -21,13 +24,14 @@ var unslingCmd = &cobra.Command{
 	Short:   "Remove work from an agent's hook",
 	Long: `Remove work from an agent's hook (the inverse of sling/hook).
 
-With no arguments, clears your own hook. With a bead ID, only unslings
-if that specific bead is currently hooked. With a target, operates on
-another agent's hook.
+With no arguments, clears your own hook. With a bead ID, cancels any queued
+capacity-scheduler dispatch and detaches its durable assignee if already
+hooked. With a target, operates only when that exact agent owns the bead.
+Targeted unsling does not require the agent's tmux session to be running.
 
 Examples:
   gt unsling                        # Clear my hook (whatever's there)
-  gt unsling gt-abc                 # Only unsling if gt-abc is hooked
+  gt unsling gt-abc                 # Cancel queued dispatch or unsling gt-abc
   gt unsling greenplace/joe            # Clear joe's hook
   gt unsling gt-abc greenplace/joe     # Unsling gt-abc from joe
 
@@ -56,7 +60,7 @@ func runUnsling(cmd *cobra.Command, args []string) error {
 	return runUnslingWith(cmd, args, unslingDryRun, unslingForce)
 }
 
-func runUnslingWith(cmd *cobra.Command, args []string, dryRun, force bool) error {
+func runUnslingWith(_ *cobra.Command, args []string, dryRun, force bool) error {
 	var targetBeadID string
 	var targetAgent string
 
@@ -77,25 +81,39 @@ func runUnslingWith(cmd *cobra.Command, args []string, dryRun, force bool) error
 		targetAgent = args[1]
 	}
 
-	// Resolve target agent (default: self)
-	var agentID string
-	var err error
+	// Find town root before resolving durable state. Unsling deliberately does
+	// not require a live tmux pane: a delayed sling may have created a polecat
+	// worktree and hook even if session startup was stopped or failed.
+	townRoot, err := workspace.FindFromCwd()
+	if err != nil {
+		return fmt.Errorf("finding town root: %w", err)
+	}
+
+	requestedAgent := ""
 	if targetAgent != "" {
-		agentID, _, _, err = resolveTargetAgent(targetAgent)
+		requestedAgent, err = resolveUnslingAgent(targetAgent)
 		if err != nil {
 			return fmt.Errorf("resolving target agent: %w", err)
 		}
-	} else {
+	}
+
+	// A bead-specific unsling is authoritative and also covers work that is
+	// still queued in the capacity scheduler. The bead's durable assignee is
+	// used when no target was supplied, so cancellation does not depend on the
+	// caller's own hook or session.
+	if targetBeadID != "" {
+		return runUnslingBead(townRoot, targetBeadID, requestedAgent, dryRun, force)
+	}
+
+	// No bead was supplied: find the work currently attached to the requested
+	// agent (or self). Explicit targets use identity-only resolution above,
+	// which continues to work after their tmux session disappears.
+	agentID := requestedAgent
+	if agentID == "" {
 		agentID, _, _, err = resolveSelfTarget()
 		if err != nil {
 			return fmt.Errorf("detecting agent identity: %w", err)
 		}
-	}
-
-	// Find town root and rig path for agent beads
-	townRoot, err := workspace.FindFromCwd()
-	if err != nil {
-		return fmt.Errorf("finding town root: %w", err)
 	}
 
 	// Convert agent ID to agent bead ID first, so we can use prefix-based routing
@@ -160,91 +178,101 @@ func runUnslingWith(cmd *cobra.Command, args []string, dryRun, force bool) error
 	}
 
 	if hookedBeadID == "" {
-		// hook_bead is empty, but there may be stale beads with status "hooked"
-		// still assigned to this agent (e.g., hook_bead was cleared but bead status
-		// wasn't updated). Clean them up so gt hook and gt unsling stay consistent.
-		cleaned := cleanStaleHookedBeads(cmd, b, agentID, targetBeadID, townRoot, beadsPath, dryRun)
-		if !cleaned {
-			if targetAgent != "" {
-				fmt.Printf("%s No work hooked for %s\n", style.Dim.Render("ℹ"), agentID)
-			} else {
-				fmt.Printf("%s Nothing on your hook\n", style.Dim.Render("ℹ"))
-			}
+		if targetAgent != "" {
+			fmt.Printf("%s No work hooked for %s\n", style.Dim.Render("ℹ"), agentID)
+		} else {
+			fmt.Printf("%s Nothing on your hook\n", style.Dim.Render("ℹ"))
 		}
 		return nil
 	}
 
-	// If specific bead requested, verify it matches
-	if targetBeadID != "" && hookedBeadID != targetBeadID {
-		return fmt.Errorf("bead %s is not hooked (current hook: %s)", targetBeadID, hookedBeadID)
-	}
+	return runUnslingBead(townRoot, hookedBeadID, agentID, dryRun, force)
+}
 
-	// Get the hooked bead to check completion and show title.
-	// The hooked bead may be in a different database than the agent bead
-	// (e.g., agent in rig db, hooked bead in town db), so resolve its path separately.
-	hookedBeadPath := beads.ResolveHookDir(townRoot, hookedBeadID, beadsPath)
-	hookedB := b
-	if hookedBeadPath != beadsPath {
-		hookedB = beads.New(hookedBeadPath)
-	}
-	hookedBead, err := hookedB.Show(hookedBeadID)
+// resolveUnslingAgent resolves a target to its canonical durable assignee
+// identity without consulting tmux. Unsling only mutates beads and scheduler
+// contexts, so requiring a pane makes stopped or failed-start polecats
+// impossible to recover.
+func resolveUnslingAgent(target string) (string, error) {
+	sessionName, err := resolveRoleToSession(target)
 	if err != nil {
-		// Bead might be deleted - still allow unsling with --force
-		if !force {
-			return fmt.Errorf("getting hooked bead %s: %w\n  Use --force to unsling anyway", hookedBeadID, err)
-		}
-		// Force mode - proceed without the bead details
-		hookedBead = &beads.Issue{ID: hookedBeadID, Title: "(unknown)"}
+		return "", err
 	}
-
-	// Check if work is complete (warn if not, unless --force)
-	isComplete := hookedBead.Status == "closed"
-	if !isComplete && !force {
-		return fmt.Errorf("hooked work %s is incomplete (%s)\n  Use --force to unsling anyway",
-			hookedBeadID, hookedBead.Title)
+	agentID, ok := sessionNameToCanonicalAddress(sessionName, target)
+	if !ok || agentID == "" {
+		return "", fmt.Errorf("cannot determine durable identity for %q", target)
 	}
+	return agentID, nil
+}
 
-	if targetAgent != "" {
-		fmt.Printf("%s Unslinging %s from %s...\n", style.Bold.Render("🪝"), hookedBeadID, agentID)
-	} else {
-		fmt.Printf("%s Unslinging %s...\n", style.Bold.Render("🪝"), hookedBeadID)
-	}
+type unslingPlan struct {
+	beadID   string
+	agentID  string
+	detach   bool
+	contexts []slingContextRecord
+	convoys  []string
+}
 
+// runUnslingBead cancels both queued scheduler state and any materialized hook.
+// The scheduler lock is acquired before the per-bead sling lock, matching the
+// scheduler's lock order. Once both locks are held, no delayed continuation can
+// attach the bead after unsling returns.
+func runUnslingBead(townRoot, beadID, requestedAgent string, dryRun, force bool) error {
 	if dryRun {
-		fmt.Printf("Would unsling hooked bead from %s\n", agentID)
+		plan, err := buildUnslingPlan(townRoot, beadID, requestedAgent, force)
+		if err != nil {
+			return err
+		}
+		printUnslingPlan(plan, true)
 		return nil
 	}
 
-	// No ClearHookBead call needed — agent bead hook slot is no longer maintained (hq-l6mm5).
+	release, err := acquireUnslingLifecycleLocks(townRoot, beadID)
+	if err != nil {
+		return err
+	}
+	defer release()
 
-	// Update hooked bead status from "hooked" back to "open".
-	// Previously, only the agent's hook slot was cleared but the bead itself stayed
-	// in "hooked" status forever. Now we update the bead to match the documented
-	// behavior: "The bead's status changes from 'hooked' back to 'open'."
-	if hookedBead.Status == beads.StatusHooked {
+	// Read and validate all candidates only after serialization. In particular,
+	// a mismatched explicit target must fail before closing a scheduler context
+	// or changing the work bead.
+	plan, err := buildUnslingPlan(townRoot, beadID, requestedAgent, force)
+	if err != nil {
+		return err
+	}
+	if !plan.detach && len(plan.contexts) == 0 && len(plan.convoys) == 0 {
+		fmt.Printf("%s Bead %s is not queued or hooked\n", style.Dim.Render("ℹ"), beadID)
+		return nil
+	}
+
+	printUnslingPlan(plan, false)
+	for _, convoyID := range plan.convoys {
+		if err := removeTrackingRelationFn(townRoot, convoyID, beadID); err != nil {
+			return fmt.Errorf("removing %s from convoy %s: %w", beadID, convoyID, err)
+		}
+	}
+	for _, ctx := range plan.contexts {
+		if err := beadsForContextRecord(ctx).CloseSlingContext(ctx.issue.ID, "unslung"); err != nil {
+			return fmt.Errorf("canceling delayed dispatch context %s: %w", ctx.issue.ID, err)
+		}
+	}
+
+	if plan.detach {
+		hookedBeadPath := beads.ResolveHookDir(townRoot, beadID, "")
+		hookedB := beads.New(hookedBeadPath)
 		openStatus := "open"
 		emptyAssignee := ""
-		if err := hookedB.Update(hookedBeadID, beads.UpdateOptions{
+		if err := hookedB.Update(beadID, beads.UpdateOptions{
 			Status:   &openStatus,
 			Assignee: &emptyAssignee,
 		}); err != nil {
-			// Non-fatal: warn but don't fail the unsling. The hook slot is already
-			// cleared, so the agent is unblocked. The bead status is a bookkeeping
-			// issue that can be fixed manually.
-			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: couldn't update bead %s status: %v\n", hookedBeadID, err)
+			return fmt.Errorf("returning bead %s to open: %w", beadID, err)
 		}
-	}
 
-	// Log unhook event
-	_ = events.LogFeed(events.TypeUnhook, agentID, events.UnhookPayload(hookedBeadID))
-
-	// Emit a propulsion signal if the target is the mayor.
-	// This allows the ACP propeller to react to hook changes event-driven.
-	if agentID == "mayor/" {
-		if townRoot, err := workspace.FindFromCwd(); err == nil && townRoot != "" {
-			session := "hq-mayor"
-			message := fmt.Sprintf("Hook updated: cleared bead %s", hookedBeadID)
-			_ = nudge.Enqueue(townRoot, session, nudge.QueuedNudge{
+		_ = events.LogFeed(events.TypeUnhook, plan.agentID, events.UnhookPayload(beadID))
+		if plan.agentID == "mayor/" {
+			message := fmt.Sprintf("Hook updated: cleared bead %s", beadID)
+			_ = nudge.Enqueue(townRoot, "hq-mayor", nudge.QueuedNudge{
 				Sender:   "unsling",
 				Message:  message,
 				Priority: nudge.PriorityNormal,
@@ -252,106 +280,164 @@ func runUnslingWith(cmd *cobra.Command, args []string, dryRun, force bool) error
 		}
 	}
 
-	fmt.Printf("%s Work removed from hook\n", style.Bold.Render("✓"))
-	fmt.Printf("  Agent %s hook cleared (was: %s)\n", agentID, hookedBeadID)
-
+	fmt.Printf("%s Work unslung; source, worktree, and branch preserved\n", style.Bold.Render("✓"))
 	return nil
 }
 
-// cleanStaleHookedBeads finds and cleans up beads with status "hooked" assigned to
-// agentID when the agent bead's hook_bead field is already null. This handles the
-// inconsistency where hook_bead was cleared (e.g., by another process) but the
-// bead's status wasn't updated back to "open". Without this, gt hook shows the
-// stale hook (via fallback query) but gt unsling says "Nothing on your hook".
-// Returns true if any stale beads were cleaned up.
-func cleanStaleHookedBeads(cmd *cobra.Command, b *beads.Beads, agentID, targetBeadID, townRoot, beadsPath string, dryRun bool) bool {
-	// Collect stale beads from local rig beads
-	staleBeads, err := b.List(beads.ListOptions{
-		Status:   beads.StatusHooked,
-		Assignee: agentID,
-		Priority: -1,
-	})
+func buildUnslingPlan(townRoot, beadID, requestedAgent string, force bool) (*unslingPlan, error) {
+	contexts, err := matchingSlingContextRecords(townRoot, beadID)
 	if err != nil {
-		staleBeads = nil
+		return nil, fmt.Errorf("checking delayed dispatch state: %w", err)
+	}
+	convoys, err := openConvoysTrackingBead(townRoot, beadID)
+	if err != nil {
+		return nil, fmt.Errorf("checking convoy dispatch state: %w", err)
 	}
 
-	// Also search town-level beads for rig-level agents (gt-dtq7).
-	// HQ beads (hq-* prefix) live in townRoot/.beads, not the rig database.
-	// Without this, stale HQ beads hooked to crew/polecats are invisible to cleanup.
-	if !isTownLevelRole(agentID) && townRoot != "" {
-		townBeadsPath := filepath.Join(townRoot, ".beads")
-		if townBeadsPath != beadsPath {
-			townB := beads.New(townBeadsPath)
-			// Search with exact agent ID
-			if townStale, err := townB.List(beads.ListOptions{
-				Status:   beads.StatusHooked,
-				Assignee: agentID,
-				Priority: -1,
-			}); err == nil {
-				staleBeads = append(staleBeads, townStale...)
-			}
-			// Also search with normalized identity (mail beads use normalized form)
-			normalizedID := mailNormalizedAgentID(agentID)
-			if normalizedID != agentID {
-				if townStale, err := townB.List(beads.ListOptions{
-					Status:   beads.StatusHooked,
-					Assignee: normalizedID,
-					Priority: -1,
-				}); err == nil {
-					staleBeads = append(staleBeads, townStale...)
-				}
-			}
+	info, err := getBeadInfoFromTownRoot(townRoot, beadID)
+	if err != nil {
+		return nil, err
+	}
+	plan := &unslingPlan{
+		beadID:   beadID,
+		agentID:  info.Assignee,
+		contexts: contexts,
+		convoys:  convoys,
+	}
+
+	active := info.Status == string(beads.StatusHooked) || info.Status == "in_progress"
+	if requestedAgent != "" {
+		switch {
+		case info.Assignee == "" && len(contexts) > 0:
+			return nil, fmt.Errorf("bead %s is queued but has no durable assignee; omit the target to cancel it safely", beadID)
+		case info.Assignee == "":
+			return nil, fmt.Errorf("bead %s is not assigned to %s", beadID, requestedAgent)
+		case info.Assignee != requestedAgent:
+			return nil, fmt.Errorf("refusing to unsling unsafe candidate %s: bead %s is assigned to %s", requestedAgent, beadID, info.Assignee)
 		}
 	}
 
-	if len(staleBeads) == 0 {
-		return false
+	if active {
+		plan.detach = true
+		if !force {
+			return nil, fmt.Errorf("hooked work %s is incomplete (%s)\n  Use --force to unsling anyway", beadID, info.Title)
+		}
+		return plan, nil
 	}
 
-	// If a specific bead was requested, filter to only that one
-	if targetBeadID != "" {
-		var filtered []*beads.Issue
-		for _, sb := range staleBeads {
-			if sb.ID == targetBeadID {
-				filtered = append(filtered, sb)
-			}
-		}
-		if len(filtered) == 0 {
-			return false
-		}
-		staleBeads = filtered
+	if info.Assignee != "" {
+		return nil, fmt.Errorf("refusing to mutate bead %s in status %s with assignee %s", beadID, info.Status, info.Assignee)
 	}
-
-	if dryRun {
-		for _, sb := range staleBeads {
-			fmt.Printf("Would clean up stale hooked bead %s (%s)\n", sb.ID, sb.Title)
-		}
-		return true
+	if len(contexts) == 0 && len(convoys) == 0 {
+		return plan, nil
 	}
+	if info.Status == "closed" || info.Status == "tombstone" || info.Status == "pinned" {
+		return nil, fmt.Errorf("refusing to cancel delayed dispatch for bead %s in status %s", beadID, info.Status)
+	}
+	return plan, nil
+}
 
-	// Clean up each stale hooked bead
-	for _, sb := range staleBeads {
-		fmt.Printf("%s Cleaning up stale hooked bead %s...\n", style.Bold.Render("🪝"), sb.ID)
-
-		// Resolve the correct beads directory for this bead
-		stalePath := beads.ResolveHookDir(townRoot, sb.ID, beadsPath)
-		staleB := b
-		if stalePath != beadsPath {
-			staleB = beads.New(stalePath)
+func matchingSlingContextRecords(townRoot, beadID string) ([]slingContextRecord, error) {
+	contexts, err := listAllSlingContextRecords(townRoot)
+	if err != nil {
+		return nil, err
+	}
+	var matches []slingContextRecord
+	for _, ctx := range contexts {
+		fields := beads.ParseSlingContextFields(ctx.issue.Description)
+		if fields != nil && fields.WorkBeadID == beadID {
+			matches = append(matches, ctx)
 		}
+	}
+	return matches, nil
+}
 
-		openStatus := "open"
-		emptyAssignee := ""
-		if err := staleB.Update(sb.ID, beads.UpdateOptions{
-			Status:   &openStatus,
-			Assignee: &emptyAssignee,
-		}); err != nil {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: couldn't clean up stale bead %s: %v\n", sb.ID, err)
+// openConvoysTrackingBead returns every open convoy that could mechanically
+// re-feed beadID after its scheduler context is closed. Unsling removes these
+// tracking relations while holding the bead lock; the convoy itself and any
+// other tracked work remain intact.
+func openConvoysTrackingBead(townRoot, beadID string) ([]string, error) {
+	townBeads := filepath.Join(townRoot, ".beads")
+	trackerIDs, err := bdDepListRawIDs(townBeads, beadID, "up", "tracks")
+	if err != nil {
+		return nil, err
+	}
+	var convoyIDs []string
+	seen := make(map[string]bool)
+	for _, trackerID := range trackerIDs {
+		if trackerID == "" || seen[trackerID] {
 			continue
 		}
-		fmt.Printf("%s Cleaned up stale bead %s (was hooked, now open)\n", style.Bold.Render("✓"), sb.ID)
+		info, err := getBeadInfoFromTownRoot(townRoot, trackerID)
+		if err != nil {
+			return nil, fmt.Errorf("validating tracker %s: %w", trackerID, err)
+		}
+		if info.Status == "open" && isConvoyIssue(info.IssueType, info.Labels) {
+			seen[trackerID] = true
+			convoyIDs = append(convoyIDs, trackerID)
+		}
 	}
-	return true
+	return convoyIDs, nil
+}
+
+func printUnslingPlan(plan *unslingPlan, dryRun bool) {
+	prefix := ""
+	if dryRun {
+		prefix = "Would "
+	}
+	if len(plan.contexts) > 0 {
+		fmt.Printf("%scancel %d delayed dispatch context(s) for %s\n", prefix, len(plan.contexts), plan.beadID)
+	}
+	if len(plan.convoys) > 0 {
+		fmt.Printf("%sremove %s from %d open convoy(s) to prevent re-dispatch\n", prefix, plan.beadID, len(plan.convoys))
+	}
+	if plan.detach {
+		fmt.Printf("%sunsling %s from %s and return the bead to open\n", prefix, plan.beadID, plan.agentID)
+	}
+	if dryRun && !plan.detach && len(plan.contexts) == 0 && len(plan.convoys) == 0 {
+		fmt.Printf("Bead %s is not queued or hooked\n", plan.beadID)
+	}
+}
+
+func acquireUnslingLifecycleLocks(townRoot, beadID string) (func(), error) {
+	runtimeDir := filepath.Join(townRoot, ".runtime")
+	if err := os.MkdirAll(runtimeDir, 0755); err != nil {
+		return nil, fmt.Errorf("creating runtime lock dir: %w", err)
+	}
+
+	releaseScheduler, err := acquireUnslingLock(filepath.Join(runtimeDir, "scheduler-dispatch.lock"), "scheduler dispatch")
+	if err != nil {
+		return nil, err
+	}
+	releaseBead, err := acquireUnslingLock(slingBeadLockPath(townRoot, beadID), "sling for bead "+beadID)
+	if err != nil {
+		releaseScheduler()
+		return nil, err
+	}
+	return func() {
+		releaseBead()
+		releaseScheduler()
+	}, nil
+}
+
+func acquireUnslingLock(path, description string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return nil, fmt.Errorf("creating lock dir for %s: %w", description, err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		release, acquired, err := lock.FlockTryAcquire(path)
+		if err != nil {
+			return nil, fmt.Errorf("acquiring %s lock: %w", description, err)
+		}
+		if acquired {
+			return release, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for %s to finish; no state was changed", description)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // mailNormalizedAgentID normalizes crew/polecats path to the canonical form

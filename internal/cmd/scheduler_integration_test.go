@@ -13,6 +13,7 @@
 package cmd
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/steveyegge/gastown/internal/beads"
 	"github.com/steveyegge/gastown/internal/config"
 	"github.com/steveyegge/gastown/internal/formula"
@@ -151,6 +153,48 @@ func setTestBeadStatus(t *testing.T, dir, beadID, status string) {
 	if n, err := res.RowsAffected(); err == nil && n != 1 {
 		t.Fatalf("set %s status affected %d rows, want 1", beadID, n)
 	}
+}
+
+func setTestBeadAssignment(t *testing.T, dir string, env []string, beadID, status, assignee string) {
+	t.Helper()
+	cmd := exec.Command("bd", "update", beadID, "--status="+status, "--assignee="+assignee)
+	cmd.Dir = dir
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bd update %s assignment failed: %v\n%s", beadID, err, out)
+	}
+}
+
+func requireTestBeadAssignment(t *testing.T, rigPath, beadID, status, assignee string) {
+	t.Helper()
+	rigBeads := beads.NewWithBeadsDir(rigPath, filepath.Join(rigPath, ".beads"))
+	issue, err := rigBeads.Show(beadID)
+	if err != nil {
+		t.Fatalf("show %s: %v", beadID, err)
+	}
+	if issue.Status != status || issue.Assignee != assignee {
+		t.Fatalf("bead %s state = status:%q assignee:%q, want status:%q assignee:%q",
+			beadID, issue.Status, issue.Assignee, status, assignee)
+	}
+}
+
+func createUnslingTestBead(t *testing.T, rigPath string, env []string, title string) string {
+	t.Helper()
+	cmd := exec.Command("bd", "create", "--title="+title, "--type=task",
+		"--description=Unsling integration test bead", "--json")
+	cmd.Dir = rigPath
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bd create unsling test bead failed: %v\n%s", err, out)
+	}
+	var issue struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(out, &issue); err != nil || issue.ID == "" {
+		t.Fatalf("parse bd create output: id=%q err=%v raw=%s", issue.ID, err, out)
+	}
+	return issue.ID
 }
 
 func installSchedulerTestFormula(t *testing.T, rigPath string) {
@@ -325,6 +369,174 @@ func hasSlingContext(t *testing.T, hqPath, workBeadID string) bool {
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+// TestUnslingCancelsQueuedDispatch verifies the public command cancels the
+// scheduler context without requiring an agent target. The source bead stays
+// open and a later scheduler cycle has nothing left to attach.
+func TestUnslingCancelsQueuedDispatch(t *testing.T) {
+	hqPath, rigPath, gtBinary, env := setupSchedulerIntegrationTown(t)
+	beadID := createUnslingTestBead(t, rigPath, env, "Unsling queued dispatch")
+	blockerID := createUnslingTestBead(t, rigPath, env, "Unsling queue blocker")
+	depCmd := exec.Command("bd", "dep", "add", beadID, blockerID)
+	depCmd.Dir = rigPath
+	depCmd.Env = env
+	if out, err := depCmd.CombinedOutput(); err != nil {
+		t.Fatalf("add blocker for queued unsling: %v\n%s", err, out)
+	}
+	slingToScheduler(t, gtBinary, hqPath, env, beadID, "testrig")
+	listed := getSchedulerList(t, gtBinary, hqPath, env)
+	if len(listed) != 1 || listed[0]["id"] != beadID || listed[0]["blocked"] != true {
+		t.Fatalf("queued test bead was not blocked before cancellation: %#v", listed)
+	}
+
+	dryRun := runGTCmdOutput(t, gtBinary, hqPath, env, "unsling", beadID, "--dry-run")
+	if !strings.Contains(dryRun, "Would cancel 1 delayed dispatch context") {
+		t.Fatalf("unsling dry-run did not describe queued cancellation:\n%s", dryRun)
+	}
+	if !hasSlingContext(t, hqPath, beadID) {
+		t.Fatal("unsling dry-run mutated the queued context")
+	}
+
+	out := runGTCmdOutput(t, gtBinary, hqPath, env, "unsling", beadID)
+	if !strings.Contains(out, "source, worktree, and branch preserved") {
+		t.Fatalf("unsling did not report preservation:\n%s", out)
+	}
+	if hasSlingContext(t, hqPath, beadID) {
+		t.Fatal("queued sling context remained open after unsling")
+	}
+	requireTestBeadAssignment(t, rigPath, beadID, "open", "")
+	closeBlocker := exec.Command("bd", "close", blockerID)
+	closeBlocker.Dir = rigPath
+	closeBlocker.Env = env
+	if out, err := closeBlocker.CombinedOutput(); err != nil {
+		t.Fatalf("close queued-work blocker: %v\n%s", err, out)
+	}
+	stranded := runGTCmdOutput(t, gtBinary, hqPath, env, "convoy", "stranded", "--json")
+	if strings.Contains(stranded, beadID) {
+		t.Fatalf("unslung bead became feedable after its blocker cleared:\n%s", stranded)
+	}
+
+	later := runGTCmdOutput(t, gtBinary, hqPath, env, "scheduler", "run", "--dry-run")
+	if strings.Contains(later, beadID) {
+		t.Fatalf("unslung queued bead was still eligible for later attachment:\n%s", later)
+	}
+}
+
+// TestUnslingStoppedPolecatWithoutPane covers a delayed dispatch that
+// materialized a durable hook/worktree but has no tmux session. Explicit target
+// resolution must use durable identity, not getSessionPane.
+func TestUnslingStoppedPolecatWithoutPane(t *testing.T) {
+	hqPath, rigPath, gtBinary, env := setupSchedulerIntegrationTown(t)
+	beadID := createUnslingTestBead(t, rigPath, env, "Unsling stopped polecat")
+	rigBeads := beads.NewWithBeadsDir(rigPath, filepath.Join(rigPath, ".beads"))
+	if _, err := rigBeads.CreateSlingContext("dispatch: "+beadID, beadID, &capacity.SlingContextFields{
+		Version: 1, WorkBeadID: beadID, TargetRig: "testrig", HookRawBead: true,
+		EnqueuedAt: "2026-08-02T00:00:00Z",
+	}); err != nil {
+		t.Fatalf("CreateSlingContext: %v", err)
+	}
+
+	assignee := "testrig/polecats/moonstone"
+	setTestBeadAssignment(t, rigPath, env, beadID, "hooked", assignee)
+	worktree := filepath.Join(hqPath, "testrig", "polecats", "moonstone")
+	if err := os.MkdirAll(worktree, 0755); err != nil {
+		t.Fatalf("mkdir preserved worktree: %v", err)
+	}
+	branchMarker := filepath.Join(worktree, "preserved.branch")
+	if err := os.WriteFile(branchMarker, []byte("polecat/moonstone/"+beadID), 0644); err != nil {
+		t.Fatalf("write branch marker: %v", err)
+	}
+
+	dryRun := runGTCmdOutput(t, gtBinary, hqPath, env,
+		"unsling", beadID, assignee, "--force", "--dry-run")
+	if strings.Contains(dryRun, "getting pane") || !strings.Contains(dryRun, "return the bead to open") {
+		t.Fatalf("missing-session dry-run failed durable resolution:\n%s", dryRun)
+	}
+	requireTestBeadAssignment(t, rigPath, beadID, "hooked", assignee)
+
+	runGTCmdOutput(t, gtBinary, hqPath, env, "unsling", beadID, assignee, "--force")
+	requireTestBeadAssignment(t, rigPath, beadID, "open", "")
+	if hasSlingContext(t, hqPath, beadID) {
+		t.Fatal("delayed context remained after stopped-polecat unsling")
+	}
+	marker, err := os.ReadFile(branchMarker)
+	if err != nil || string(marker) != "polecat/moonstone/"+beadID {
+		t.Fatalf("worktree/branch marker was not preserved: data=%q err=%v", marker, err)
+	}
+}
+
+// TestUnslingUnsafeCandidateDoesNotMutate proves that naming the wrong stopped
+// polecat fails closed before either the scheduler context or source bead is
+// changed.
+func TestUnslingUnsafeCandidateDoesNotMutate(t *testing.T) {
+	hqPath, rigPath, gtBinary, env := setupSchedulerIntegrationTown(t)
+	beadID := createUnslingTestBead(t, rigPath, env, "Unsling unsafe candidate")
+	rigBeads := beads.NewWithBeadsDir(rigPath, filepath.Join(rigPath, ".beads"))
+	if _, err := rigBeads.CreateSlingContext("dispatch: "+beadID, beadID, &capacity.SlingContextFields{
+		Version: 1, WorkBeadID: beadID, TargetRig: "testrig", HookRawBead: true,
+		EnqueuedAt: "2026-08-02T00:00:00Z",
+	}); err != nil {
+		t.Fatalf("CreateSlingContext: %v", err)
+	}
+	setTestBeadAssignment(t, rigPath, env, beadID, "hooked", "testrig/polecats/moonstone")
+
+	out, err := runGTCmdMayFail(t, gtBinary, hqPath, env,
+		"unsling", beadID, "testrig/polecats/jet", "--force")
+	if err == nil || !strings.Contains(out, "unsafe candidate") {
+		t.Fatalf("wrong candidate did not fail closed: err=%v\n%s", err, out)
+	}
+	requireTestBeadAssignment(t, rigPath, beadID, "hooked", "testrig/polecats/moonstone")
+	if !hasSlingContext(t, hqPath, beadID) {
+		t.Fatal("unsafe candidate attempt closed the delayed context")
+	}
+}
+
+// TestUnslingSerializesWithDelayedAttach holds the scheduler lock while the
+// command starts, then materializes the hook before releasing it. Unsling must
+// re-read under lock and remove the late attachment before returning.
+func TestUnslingSerializesWithDelayedAttach(t *testing.T) {
+	hqPath, rigPath, gtBinary, env := setupSchedulerIntegrationTown(t)
+	beadID := createUnslingTestBead(t, rigPath, env, "Unsling delayed attach race")
+	slingToScheduler(t, gtBinary, hqPath, env, beadID, "testrig")
+
+	lockPath := filepath.Join(hqPath, ".runtime", "scheduler-dispatch.lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0755); err != nil {
+		t.Fatalf("mkdir scheduler lock dir: %v", err)
+	}
+	dispatchLock := flock.New(lockPath)
+	locked, err := dispatchLock.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("hold scheduler lock: locked=%v err=%v", locked, err)
+	}
+
+	var output bytes.Buffer
+	assignee := "testrig/polecats/moonstone"
+	unsling := exec.Command(gtBinary, "unsling", beadID, assignee, "--force")
+	unsling.Dir = hqPath
+	unsling.Env = env
+	unsling.Stdout = &output
+	unsling.Stderr = &output
+	if err := unsling.Start(); err != nil {
+		_ = dispatchLock.Unlock()
+		t.Fatalf("start unsling: %v", err)
+	}
+
+	// Simulate the already-planned delayed continuation materializing while it
+	// owns the scheduler lock. The unsling command cannot inspect/mutate until
+	// this transition completes.
+	setTestBeadAssignment(t, rigPath, env, beadID, "hooked", assignee)
+	if err := dispatchLock.Unlock(); err != nil {
+		t.Fatalf("release scheduler lock: %v", err)
+	}
+	if err := unsling.Wait(); err != nil {
+		t.Fatalf("unsling after delayed attach failed: %v\n%s", err, output.String())
+	}
+
+	requireTestBeadAssignment(t, rigPath, beadID, "open", "")
+	if hasSlingContext(t, hqPath, beadID) {
+		t.Fatal("context remained after serialized delayed-attach cancellation")
+	}
+}
 
 // TestSchedulerCircuitBreakerExclusion verifies that a bead with dispatch_failures
 // >= maxDispatchFailures is excluded from scheduler list and dry-run dispatch.

@@ -149,7 +149,7 @@ A comprehensive catalog of all cleanup-related commands in the gastown/beads eco
 | `cleanupOrphanedProcesses()` | `polecat.go` | Auto-runs after nuke/stale cleanup |
 | `retirePolecatSessionAfterDone()` | `done.go` | Self-terminates tmux session with PID exclusion after durable handoff |
 | `rollbackSlingArtifacts()` | `sling.go` | Cleans up partial sling failures |
-| `cleanStaleHookedBeads()` | `unsling.go` | Repairs beads stuck in "hooked" state |
+| `runUnslingBead()` | `unsling.go` | Cancels delayed sling contexts and repairs durable hooks without deleting worktrees or branches |
 | `gt signal stop` | `signal_stop.go` | Clears stop-state temp files at turn boundaries |
 | `make install` | `Makefile` | Removes stale `~/go/bin/gt` and `~/bin/gt` binaries |
 

@@ -1288,13 +1288,12 @@ func restorePinnedBead(townRoot, beadID, assignee string) {
 }
 
 func tryAcquireSlingBeadLock(townRoot, beadID string) (func(), error) {
-	lockDir := filepath.Join(townRoot, ".runtime", "locks", "sling")
+	lockPath := slingBeadLockPath(townRoot, beadID)
+	lockDir := filepath.Dir(lockPath)
 	if err := os.MkdirAll(lockDir, 0755); err != nil {
 		return nil, fmt.Errorf("creating sling lock dir: %w", err)
 	}
 
-	safeBeadID := strings.NewReplacer("/", "_", ":", "_").Replace(beadID)
-	lockPath := filepath.Join(lockDir, safeBeadID+".flock")
 	release, locked, err := lock.FlockTryAcquire(lockPath)
 	if err != nil {
 		return nil, fmt.Errorf("acquiring sling lock for bead %s: %w", beadID, err)
@@ -1304,6 +1303,11 @@ func tryAcquireSlingBeadLock(townRoot, beadID string) (func(), error) {
 	}
 
 	return release, nil
+}
+
+func slingBeadLockPath(townRoot, beadID string) string {
+	safeBeadID := strings.NewReplacer("/", "_", ":", "_").Replace(beadID)
+	return filepath.Join(townRoot, ".runtime", "locks", "sling", safeBeadID+".flock")
 }
 
 // tryAcquireSlingAssigneeLock acquires a per-assignee file lock to serialize concurrent

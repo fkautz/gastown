@@ -20,11 +20,25 @@ import (
 
 // --- Environment helpers ---
 
-// cleanSchedulerTestEnv returns os.Environ() with GT_*/BD_* variables removed
-// (except GT_DOLT_PORT and BEADS_DOLT_PORT) and HOME overridden to tmpHome.
-// This isolates gt/bd processes from the host while preserving test Dolt routing.
+// cleanSchedulerTestEnv returns os.Environ() with GT_*/BD_* variables removed,
+// HOME overridden to tmpHome, and every Dolt port alias pinned to the isolated
+// integration server. This keeps command-level fixtures off the live server.
 func cleanSchedulerTestEnv(tmpHome string) []string {
-	return testutil.CleanGTEnv("HOME=" + tmpHome)
+	env := testutil.CleanGTEnv("HOME=" + tmpHome)
+	// A developer shell may point the BEADS_* aliases at the live server even
+	// while integration TestMain supplies an isolated GT_DOLT_PORT. Pin every
+	// alias to the isolated endpoint so command-level tests cannot escape their
+	// fixture or look for fixture databases on port 3307.
+	env = beads.StripEnvKey(env, "BEADS_DOLT_SERVER_PORT")
+	env = beads.StripEnvKey(env, "BEADS_DOLT_PORT")
+	port := os.Getenv("GT_DOLT_PORT")
+	if port == "" {
+		port = os.Getenv("BEADS_DOLT_PORT")
+	}
+	if port != "" {
+		env = append(env, "BEADS_DOLT_SERVER_PORT="+port, "BEADS_DOLT_PORT="+port)
+	}
+	return env
 }
 
 // --- File helpers ---
