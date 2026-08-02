@@ -1669,6 +1669,76 @@ func TestReuseIdlePolecat_UsesCanonicalOriginDefaultBranch(t *testing.T) {
 	}
 }
 
+func TestFindReusableIdlePolecats_MixedCandidatesSelectsOnlySafe(t *testing.T) {
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+
+	unsafe, err := mgr.AddWithOptions("alpha", AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions unsafe: %v", err)
+	}
+	_ = git.NewGit(unsafe.ClonePath).CleanForce()
+	unsafeHead := createStalePolecatCommit(t, unsafe.ClonePath, "HEAD", "polecat/alpha-preserved")
+	unsafeBranch, err := git.NewGit(unsafe.ClonePath).CurrentBranch()
+	if err != nil {
+		t.Fatalf("unsafe CurrentBranch: %v", err)
+	}
+
+	safe, err := mgr.AddWithOptions("bravo", AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions safe: %v", err)
+	}
+	_ = git.NewGit(safe.ClonePath).CleanForce()
+
+	candidates, err := mgr.FindReusableIdlePolecats()
+	if err != nil {
+		t.Fatalf("FindReusableIdlePolecats: %v", err)
+	}
+	if len(candidates) != 1 || candidates[0].Name != safe.Name {
+		t.Fatalf("reusable candidates = %+v, want only %q", candidates, safe.Name)
+	}
+
+	selected, err := mgr.ReuseIdlePolecat(candidates[0].Name, AddOptions{HookBead: "gt-mixed"})
+	if err != nil {
+		t.Fatalf("ReuseIdlePolecat safe candidate: %v", err)
+	}
+	if selected.Name != safe.Name {
+		t.Fatalf("selected polecat = %q, want %q", selected.Name, safe.Name)
+	}
+
+	unsafeGit := git.NewGit(unsafe.ClonePath)
+	if got, err := unsafeGit.CurrentBranch(); err != nil || got != unsafeBranch {
+		t.Fatalf("unsafe branch changed: got %q err=%v, want %q", got, err, unsafeBranch)
+	}
+	if got, err := unsafeGit.Rev("HEAD"); err != nil || got != unsafeHead {
+		t.Fatalf("unsafe HEAD changed: got %q err=%v, want %q", got, err, unsafeHead)
+	}
+}
+
+func TestFindReusableIdlePolecats_NoSafeCandidateFailsClosed(t *testing.T) {
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+
+	unsafe, err := mgr.AddWithOptions("alpha", AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
+	}
+	_ = git.NewGit(unsafe.ClonePath).CleanForce()
+	unsafeHead := createStalePolecatCommit(t, unsafe.ClonePath, "HEAD", "polecat/alpha-preserved")
+
+	candidates, err := mgr.FindReusableIdlePolecats()
+	if err != nil {
+		t.Fatalf("FindReusableIdlePolecats: %v", err)
+	}
+	if len(candidates) != 0 {
+		t.Fatalf("reusable candidates = %+v, want none", candidates)
+	}
+	if idle, err := mgr.FindIdlePolecat(); err != nil || idle != nil {
+		t.Fatalf("FindIdlePolecat = %+v, %v; want nil, nil", idle, err)
+	}
+	if got, err := git.NewGit(unsafe.ClonePath).Rev("HEAD"); err != nil || got != unsafeHead {
+		t.Fatalf("unsafe HEAD changed during fail-closed selection: got %q err=%v, want %q", got, err, unsafeHead)
+	}
+}
+
 // TestAddWithOptions_ResumeBranch verifies gh#3602: when ResumeBranch is set,
 // AddWithOptions checks out the named existing branch instead of creating a
 // fresh polecat/<name>/<bead>+<ts> branch. This lets `gt sling --branch/--pr`
@@ -2640,16 +2710,15 @@ func TestReuseIdlePolecat_KillsLiveSession(t *testing.T) {
 		t.Skip("tmux not installed")
 	}
 
-	townRoot := t.TempDir()
-	rigName := "testreuse"
-	rigPath := filepath.Join(townRoot, rigName)
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+	townRoot := filepath.Dir(mgr.rig.Path)
+	rigName := mgr.rig.Name
 	polecatName := "toast"
-
-	// Create minimal polecat directory structure
-	polecatDir := filepath.Join(rigPath, "polecats", polecatName)
-	if err := os.MkdirAll(polecatDir, 0755); err != nil {
-		t.Fatalf("mkdir polecat dir: %v", err)
+	p, err := mgr.AddWithOptions(polecatName, AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
 	}
+	_ = git.NewGit(p.ClonePath).CleanForce()
 
 	// Register a unique prefix for session naming
 	reg := session.NewPrefixRegistry()
@@ -2659,11 +2728,10 @@ func TestReuseIdlePolecat_KillsLiveSession(t *testing.T) {
 	t.Cleanup(func() { session.SetDefaultRegistry(old) })
 
 	tm := tmux.NewTmux()
-	r := &rig.Rig{Name: rigName, Path: rigPath}
-	mgr := NewManager(r, git.NewGit(rigPath), tm)
+	mgr.tmux = tm
 
 	// Create a live tmux session (simulates Claude sitting at ❯ after gt done)
-	sessMgr := NewSessionManager(tm, r)
+	sessMgr := NewSessionManager(tm, mgr.rig)
 	sessionName := sessMgr.SessionName(polecatName)
 	if err := tm.NewSessionWithCommand(sessionName, townRoot, "sleep 300"); err != nil {
 		t.Fatalf("create tmux session: %v", err)
@@ -2684,24 +2752,11 @@ func TestReuseIdlePolecat_KillsLiveSession(t *testing.T) {
 		t.Fatal("precondition: heartbeat should exist")
 	}
 
-	// Call ReuseIdlePolecat — it will kill the session, then fail on worktree
-	// operations (no real git repo). The important thing is it does NOT return
-	// ErrSessionRunning.
+	// The valid, clean worktree is recovery-certified before its dead-prompt
+	// session is removed.
 	_, reuseErr := mgr.ReuseIdlePolecat(polecatName, AddOptions{})
-
-	// Verify it did NOT return ErrSessionRunning (the old buggy behavior)
-	if errors.Is(reuseErr, ErrSessionRunning) {
-		t.Fatalf("ReuseIdlePolecat returned ErrSessionRunning for live session — " +
-			"this is the sling-reuse-stale-session bug: idle polecats with live " +
-			"sessions must have their session killed, not rejected")
-	}
-
-	// We expect an error from later steps (worktree not found), but not from session handling
-	if reuseErr == nil {
-		t.Fatal("expected error from worktree operations (test has no real git repo)")
-	}
-	if !strings.Contains(reuseErr.Error(), "worktree") {
-		t.Logf("ReuseIdlePolecat error (expected worktree-related): %v", reuseErr)
+	if reuseErr != nil {
+		t.Fatalf("ReuseIdlePolecat: %v", reuseErr)
 	}
 
 	// Verify the session was killed
@@ -2713,6 +2768,62 @@ func TestReuseIdlePolecat_KillsLiveSession(t *testing.T) {
 	// Verify heartbeat was cleaned up
 	if hb := ReadSessionHeartbeat(townRoot, sessionName); hb != nil {
 		t.Error("heartbeat should have been removed after session kill")
+	}
+}
+
+func TestReuseIdlePolecat_NonReusableDoesNotMutateSessionOrBranch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("tmux not supported on Windows")
+	}
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+	townRoot := filepath.Dir(mgr.rig.Path)
+	polecatName := "unsafe"
+	p, err := mgr.AddWithOptions(polecatName, AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
+	}
+	_ = git.NewGit(p.ClonePath).CleanForce()
+	unsafeHead := createStalePolecatCommit(t, p.ClonePath, "HEAD", "polecat/unsafe-preserved")
+	unsafeBranch, err := git.NewGit(p.ClonePath).CurrentBranch()
+	if err != nil {
+		t.Fatalf("CurrentBranch: %v", err)
+	}
+
+	reg := session.NewPrefixRegistry()
+	reg.Register("gt", mgr.rig.Name)
+	old := session.DefaultRegistry()
+	session.SetDefaultRegistry(reg)
+	t.Cleanup(func() { session.SetDefaultRegistry(old) })
+
+	tm := tmux.NewTmux()
+	mgr.tmux = tm
+	sessionName := NewSessionManager(tm, mgr.rig).SessionName(polecatName)
+	if err := tm.NewSessionWithCommand(sessionName, townRoot, "sleep 300"); err != nil {
+		t.Fatalf("create tmux session: %v", err)
+	}
+	t.Cleanup(func() { _ = tm.KillSessionWithProcesses(sessionName) })
+	TouchSessionHeartbeat(townRoot, sessionName)
+
+	_, reuseErr := mgr.ReuseIdlePolecat(polecatName, AddOptions{HookBead: "gt-next"})
+	if !errors.Is(reuseErr, ErrPolecatNeedsRecovery) {
+		t.Fatalf("ReuseIdlePolecat error = %v, want ErrPolecatNeedsRecovery", reuseErr)
+	}
+	if running, _ := tm.HasSession(sessionName); !running {
+		t.Fatal("non-reusable polecat session was killed before recovery certification")
+	}
+	if hb := ReadSessionHeartbeat(townRoot, sessionName); hb == nil {
+		t.Fatal("non-reusable polecat heartbeat was removed")
+	}
+	worktreeGit := git.NewGit(p.ClonePath)
+	if got, err := worktreeGit.CurrentBranch(); err != nil || got != unsafeBranch {
+		t.Fatalf("unsafe branch changed: got %q err=%v, want %q", got, err, unsafeBranch)
+	}
+	if got, err := worktreeGit.Rev("HEAD"); err != nil || got != unsafeHead {
+		t.Fatalf("unsafe HEAD changed: got %q err=%v, want %q", got, err, unsafeHead)
 	}
 }
 
@@ -2813,15 +2924,15 @@ func TestReuseIdlePolecat_KillsStaleSession(t *testing.T) {
 		t.Skip("tmux not installed")
 	}
 
-	townRoot := t.TempDir()
-	rigName := "teststale"
-	rigPath := filepath.Join(townRoot, rigName)
+	mgr, _ := setupCanonicalBranchManagerTest(t)
+	townRoot := filepath.Dir(mgr.rig.Path)
+	rigName := mgr.rig.Name
 	polecatName := "marmalade"
-
-	polecatDir := filepath.Join(rigPath, "polecats", polecatName)
-	if err := os.MkdirAll(polecatDir, 0755); err != nil {
-		t.Fatalf("mkdir polecat dir: %v", err)
+	p, err := mgr.AddWithOptions(polecatName, AddOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions: %v", err)
 	}
+	_ = git.NewGit(p.ClonePath).CleanForce()
 
 	reg := session.NewPrefixRegistry()
 	reg.Register("gt", rigName)
@@ -2830,10 +2941,9 @@ func TestReuseIdlePolecat_KillsStaleSession(t *testing.T) {
 	t.Cleanup(func() { session.SetDefaultRegistry(old) })
 
 	tm := tmux.NewTmux()
-	r := &rig.Rig{Name: rigName, Path: rigPath}
-	mgr := NewManager(r, git.NewGit(rigPath), tm)
+	mgr.tmux = tm
 
-	sessMgr := NewSessionManager(tm, r)
+	sessMgr := NewSessionManager(tm, mgr.rig)
 	sessionName := sessMgr.SessionName(polecatName)
 	if err := tm.NewSessionWithCommand(sessionName, townRoot, "sleep 300"); err != nil {
 		t.Fatalf("create tmux session: %v", err)
@@ -2852,10 +2962,8 @@ func TestReuseIdlePolecat_KillsStaleSession(t *testing.T) {
 	}
 
 	_, reuseErr := mgr.ReuseIdlePolecat(polecatName, AddOptions{})
-
-	// Should not return ErrSessionRunning
-	if errors.Is(reuseErr, ErrSessionRunning) {
-		t.Fatal("ReuseIdlePolecat should not return ErrSessionRunning for stale session")
+	if reuseErr != nil {
+		t.Fatalf("ReuseIdlePolecat: %v", reuseErr)
 	}
 
 	// Session should be killed

@@ -1803,16 +1803,16 @@ func (m *Manager) ReuseIdlePolecat(name string, opts AddOptions) (*Polecat, erro
 			current.State = StateIdle
 		}
 	}
+	if decision := m.reuseDecisionForPolecat(name, current.State); !decision.Reusable {
+		return nil, fmt.Errorf("%w: %s", ErrPolecatNeedsRecovery, decision.Reason)
+	}
 	if current.State == StateIdle {
 		// A live session with no active work is a dead prompt, not preserved work.
-		// Clear it before evaluating reuse so recovery-blocked idle slots don't
-		// continue consuming capacity.
+		// Recovery certification must happen first: killing the session is itself
+		// a mutation and unsafe candidates must remain completely untouched.
 		if err := m.killExistingPolecatSession(name, "reuse"); err != nil {
 			return nil, err
 		}
-	}
-	if decision := m.reuseDecisionForPolecat(name, current.State); !decision.Reusable {
-		return nil, fmt.Errorf("%w: %s", ErrPolecatNeedsRecovery, decision.Reason)
 	}
 
 	// Get worktree path (must already exist for reuse)
@@ -2309,19 +2309,31 @@ func (m *Manager) List() ([]*Polecat, error) {
 	return polecats, nil
 }
 
-// FindIdlePolecat returns the first idle polecat in the rig, or nil if none.
-// Idle means no hook, no active session, and no pending completion/MR cleanup state.
-func (m *Manager) FindIdlePolecat() (*Polecat, error) {
+// FindReusableIdlePolecats returns every idle polecat whose current workstate is
+// explicitly certified SAFE_TO_NUKE and reusable. Callers may try candidates in
+// order, but must still revalidate through ReuseIdlePolecat before mutating one.
+func (m *Manager) FindReusableIdlePolecats() ([]*Polecat, error) {
 	polecats, err := m.List()
 	if err != nil {
 		return nil, err
 	}
+	var reusable []*Polecat
 	for _, p := range polecats {
 		if p.State == StateIdle && m.reuseDecisionForPolecat(p.Name, p.State).Reusable {
-			return p, nil
+			reusable = append(reusable, p)
 		}
 	}
-	return nil, nil
+	return reusable, nil
+}
+
+// FindIdlePolecat returns the first recovery-certified idle polecat in the rig,
+// or nil if none. Kept as a convenience wrapper for existing callers.
+func (m *Manager) FindIdlePolecat() (*Polecat, error) {
+	polecats, err := m.FindReusableIdlePolecats()
+	if err != nil || len(polecats) == 0 {
+		return nil, err
+	}
+	return polecats[0], nil
 }
 
 // ReuseDecisionForPolecat exposes the same reuse verdict used by FindIdlePolecat
@@ -2338,7 +2350,12 @@ func (m *Manager) WorkstateDispositionForPolecat(name string, state State, issue
 
 func (m *Manager) reuseDecisionForPolecat(name string, state State) SlotReuseDecision {
 	d := m.WorkstateDispositionForPolecat(name, state, "")
-	return SlotReuseDecision{Reusable: d.Reusable, Reason: d.Reason}
+	reusable := d.Verdict == WorkstateVerdictSafeToNuke && d.Reusable
+	reason := d.Reason
+	if !reusable && reason == "" {
+		reason = d.Verdict
+	}
+	return SlotReuseDecision{Reusable: reusable, Reason: reason}
 }
 
 func (m *Manager) workstateInputForPolecat(name string, state State, issue string) WorkstateInput {

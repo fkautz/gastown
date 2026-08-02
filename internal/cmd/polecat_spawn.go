@@ -180,63 +180,62 @@ func SpawnPolecatForSling(rigName string, opts SlingSpawnOptions) (*SpawnedPolec
 		fmt.Println("  Allocating fresh polecat after reclaiming broken idle sandbox...")
 	}
 
-	// Persistent polecat model (gt-4ac): try to reuse an idle polecat first.
-	// Idle polecats have completed their work but kept their sandbox (worktree).
-	// Reusing avoids the overhead of creating a new worktree.
-	idlePolecat, findErr := polecatMgr.FindIdlePolecat()
-	if findErr == nil && idlePolecat != nil {
-		polecatName := idlePolecat.Name
-		fmt.Printf("Reusing idle polecat: %s\n", polecatName)
+	// Persistent polecat model (gt-4ac): try recovery-certified idle polecats in
+	// order. ReuseIdlePolecat revalidates under the per-polecat lock; if a
+	// candidate becomes unsafe between discovery and reuse, continue to the next
+	// certified candidate without mutating the unsafe one.
+	idlePolecats, findErr := polecatMgr.FindReusableIdlePolecats()
+	if findErr == nil {
+		for _, idlePolecat := range idlePolecats {
+			polecatName := idlePolecat.Name
+			fmt.Printf("Reusing idle polecat: %s\n", polecatName)
 
-		// ResumeBranch takes precedence over BaseBranch / integration auto-detection:
-		// when the user (or scheduler) wants to resume an existing PR branch, we
-		// must not start from main or an integration branch.
-		baseBranch := opts.BaseBranch
-		if opts.ResumeBranch == "" {
-			if baseBranch == "" && opts.HookBead != "" {
-				settingsPath := filepath.Join(r.Path, "settings", "config.json")
-				polecatIntegrationEnabled := true
-				if settings, err := config.LoadRigSettings(settingsPath); err == nil && settings.MergeQueue != nil {
-					polecatIntegrationEnabled = settings.MergeQueue.IsPolecatIntegrationEnabled()
-				}
-				if polecatIntegrationEnabled {
-					repoGit, repoErr := getRigGit(r.Path)
-					if repoErr == nil {
-						bd := beads.New(r.Path)
-						detected, detectErr := beads.DetectIntegrationBranch(bd, repoGit, opts.HookBead)
-						if detectErr == nil && detected != "" {
-							baseBranch = "origin/" + detected
-							fmt.Printf("  Auto-detected integration branch: %s\n", detected)
+			// ResumeBranch takes precedence over BaseBranch / integration auto-detection:
+			// when the user (or scheduler) wants to resume an existing PR branch, we
+			// must not start from main or an integration branch.
+			baseBranch := opts.BaseBranch
+			if opts.ResumeBranch == "" {
+				if baseBranch == "" && opts.HookBead != "" {
+					settingsPath := filepath.Join(r.Path, "settings", "config.json")
+					polecatIntegrationEnabled := true
+					if settings, err := config.LoadRigSettings(settingsPath); err == nil && settings.MergeQueue != nil {
+						polecatIntegrationEnabled = settings.MergeQueue.IsPolecatIntegrationEnabled()
+					}
+					if polecatIntegrationEnabled {
+						repoGit, repoErr := getRigGit(r.Path)
+						if repoErr == nil {
+							bd := beads.New(r.Path)
+							detected, detectErr := beads.DetectIntegrationBranch(bd, repoGit, opts.HookBead)
+							if detectErr == nil && detected != "" {
+								baseBranch = "origin/" + detected
+								fmt.Printf("  Auto-detected integration branch: %s\n", detected)
+							}
 						}
 					}
 				}
+				if baseBranch != "" && !strings.HasPrefix(baseBranch, "origin/") {
+					baseBranch = "origin/" + baseBranch
+				}
 			}
-			if baseBranch != "" && !strings.HasPrefix(baseBranch, "origin/") {
-				baseBranch = "origin/" + baseBranch
-			}
-		}
 
-		// Reuse the idle polecat with branch-only operations (no worktree add/remove).
-		// Phase 3 of persistent-polecat-pool: eliminates ~5s worktree creation overhead.
-		// If reuse is unsafe or fails, allocate a new polecat instead of repairing
-		// this worktree destructively.
-		addOpts := polecat.AddOptions{
-			HookBead:     opts.HookBead,
-			BaseBranch:   baseBranch,
-			ResumeBranch: opts.ResumeBranch,
-		}
-		reuseOK := false
-		if _, err := polecatMgr.ReuseIdlePolecat(polecatName, addOpts); err != nil {
-			if errors.Is(err, polecat.ErrPolecatNeedsRecovery) {
-				fmt.Printf("  Idle polecat %s needs recovery before reuse: %v; allocating new...\n", polecatName, err)
-			} else {
+			// Reuse the idle polecat with branch-only operations (no worktree add/remove).
+			// Phase 3 of persistent-polecat-pool: eliminates ~5s worktree creation overhead.
+			// If reuse is unsafe or fails, allocate a new polecat instead of repairing
+			// this worktree destructively.
+			addOpts := polecat.AddOptions{
+				HookBead:     opts.HookBead,
+				BaseBranch:   baseBranch,
+				ResumeBranch: opts.ResumeBranch,
+			}
+			if _, err := polecatMgr.ReuseIdlePolecat(polecatName, addOpts); err != nil {
+				if errors.Is(err, polecat.ErrPolecatNeedsRecovery) {
+					fmt.Printf("  Idle polecat %s needs recovery before reuse: %v; trying next certified candidate...\n", polecatName, err)
+					continue
+				}
 				fmt.Printf("  Branch-only reuse failed for idle polecat %s: %v; allocating new...\n", polecatName, err)
+				break
 			}
-		} else {
-			reuseOK = true
-		}
 
-		if reuseOK {
 			polecatObj, err := polecatMgr.Get(polecatName)
 			if err != nil {
 				return nil, fmt.Errorf("getting idle polecat after reuse: %w", err)
